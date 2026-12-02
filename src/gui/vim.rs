@@ -11,6 +11,8 @@ pub(super) enum Mode {
     Normal,
     Insert,
     Command,
+    /// The detail pane has the keyboard (scroll, find).
+    Detail,
 }
 
 /// A key pressed in NORMAL mode.
@@ -36,6 +38,8 @@ impl App {
     pub(super) fn mode(&self) -> Mode {
         if self.cmdline.is_some() {
             Mode::Command
+        } else if self.dview.focused {
+            Mode::Detail
         } else if self.search_mode {
             Mode::Insert
         } else {
@@ -44,7 +48,7 @@ impl App {
     }
 
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) -> Option<Action> {
-        if self.sync_open || self.editor.is_some() || self.settings.is_some() {
+        if self.sync_open || self.editor.is_some() || self.settings.is_some() || self.note_edit.is_some() {
             return None; // dialogs own the keyboard
         }
         if self.help {
@@ -145,6 +149,7 @@ impl App {
             Mode::Command => self.command_keys(ctx),
             Mode::Insert => self.insert_keys(ctx),
             Mode::Normal => self.normal_keys(ctx),
+            Mode::Detail => self.detail_keys(ctx),
         }
     }
 
@@ -179,6 +184,7 @@ impl App {
             key(Modifiers::SHIFT, Key::Tab, NKey::Group(-1));
             key(Modifiers::NONE, Key::Tab, NKey::Group(1));
             key(Modifiers::NONE, Key::Escape, NKey::Esc);
+            key(Modifiers::NONE, Key::ArrowRight, NKey::Char('l'));
             #[cfg(target_os = "macos")]
             {
                 // the macOS habits stay: ⌘S pin, ⌘D delete
@@ -309,6 +315,8 @@ impl App {
                 'Y' => return Some(Action::Activate(sel, false)),
                 'x' | 'X' | 'D' => return Some(Action::Delete(sel)),
                 'o' | 'O' => self.open_selected(ctx),
+                'l' => self.focus_detail(ctx),
+                'e' => self.edit_note(),
                 ' ' => self.actions = Some(0),
                 'q' => self.close(ctx),
                 _ => {}
@@ -523,6 +531,18 @@ impl App {
                 None => self.notify(tf!("没有这个固定分组：{arg}", "no such pin group: {arg}")),
             },
             "unpin" => return Some(Action::PinTo(sel, 0)),
+            // :note        edit the note;  :note text  set it;  :nonote  remove it
+            "note" | "no" if arg.is_empty() => self.edit_note(),
+            "note" | "no" => {
+                if let Some(id) = self.items.get(sel).map(|m| m.id) {
+                    self.save_note(id, arg);
+                }
+            }
+            "nonote" => {
+                if let Some(id) = self.items.get(sel).map(|m| m.id) {
+                    self.save_note(id, "");
+                }
+            }
             "noh" | "nohlsearch" => {
                 self.query.clear();
                 self.dirty = true;
@@ -595,6 +615,8 @@ impl App {
             ("m{x}  m0", t!("放进按键为 x 的固定分组（再按取消）/ 默认固定分组", "put into the pin group on key x (again: unpin) / the default one")),
             ("'{x}", t!("跳到按键为 x 的分组", "go to the group on key x")),
             ("o", t!("打开链接或路径", "open link or path")),
+            ("e", t!("编辑备注（搜索时也会搜备注）", "edit the note (search finds notes too)")),
+            ("l  →", t!("进入详情：j/k ^d/^u 滚动，gg/G 首尾，/ 在详情里搜索，n/N 跳转，h/Esc 返回", "into the detail: j/k ^d/^u scroll, gg/G ends, / find in it, n/N jump, h/Esc back")),
             ("/  i", t!("搜索（Esc 回到列表，保留关键词）", "search (Esc back to the list, keeps it)")),
             ("^u ^w", t!("搜索时清空 / 删除一个词", "while searching: clear / delete word")),
             ("gt gT  Tab", t!("下一个 / 上一个分组", "next / previous group")),
@@ -610,6 +632,7 @@ impl App {
             (":y  :p  :d", t!("复制 / 粘贴 / 删除当前条目", "yank / paste / delete the item")),
             (":pin [x]", t!("固定到分组 x（按键、名字或编号；省略为默认）", "pin to group x (key, name or number; default when omitted)")),
             (":unpin", t!("取消固定", "unpin")),
+            (t!(":note [文字]", ":note [text]"), t!("编辑备注 / 直接设为这段文字（:nonote 删除）", "edit the note / set it (:nonote removes it)")),
             (":g 2  :g 名字", t!("切换到第 2 个 / 指定名字的分组", "go to group 2 / by name")),
             (":bn  :bp", t!("下一个 / 上一个分组", "next / previous group")),
             (":groups", t!("管理分组", "manage groups")),

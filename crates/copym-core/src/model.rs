@@ -61,6 +61,8 @@ pub struct ItemMeta {
     pub ocr: Option<String>,
     /// Pin group the item is in (`GroupDef::board`); 0 = not pinned.
     pub board: u32,
+    /// Note typed by the user.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,6 +137,8 @@ pub enum Request {
     ReloadConfig,
     /// The newer release found by the background check; `now` checks again first.
     CheckUpdate { now: bool },
+    /// Set the note of an item (empty = remove it).
+    SetNote { id: u64, note: String },
 }
 
 /// A release newer than the running build.

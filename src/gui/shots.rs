@@ -25,6 +25,7 @@ fn item(id: u64, kind: Kind, preview: &str, mins_ago: i64, pinned: bool) -> Item
         hash: id,
         ocr: None,
         board: pinned as u32,
+        note: None,
     }
 }
 
@@ -41,6 +42,7 @@ fn app(theme: &str, lang: Lang) -> App {
         item(4, Kind::Text, "Mixed English 与中文 gjpqy 混排 descenders and a long line that gets cut", 90, false),
         item(5, Kind::Text, "~/Documents/copym/README.md", 60 * 26, false),
     ];
+    app.items[2].note = Some(t!("部署脚本模板", "deploy script template").into());
     app.layout_list();
     app.selected = 0;
     app.detail = Some((1, Detail::Text { kind: TextKind::Plain, body: "您的验证码是 482913，5 分钟内有效。".into() }));
@@ -133,6 +135,20 @@ fn shots() {
                 a.pending.clear();
                 a.selected = 0;
                 a.actions = Some(0);
+            });
+            // an item with a note, and the note dialog
+            shoot(&format!("note-{t}-{l}"), app(theme, lang), WINDOW, |a| a.selected = 2);
+            shoot(&format!("note-edit-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                a.selected = 2;
+                a.edit_note();
+            });
+            // the detail pane with the keyboard, finding inside a long text
+            shoot(&format!("detail-find-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                let body: String = (1..=80).map(|n| format!("{n:>3}  line of a long log, request id {n:04} copym ok\n")).collect();
+                a.detail = Some((1, Detail::Text { kind: TextKind::Plain, body }));
+                a.dview.id = 1;
+                a.dview.focused = true;
+                a.dview.find = "0042".into();
             });
             for section in 0..6 {
                 shoot(&format!("settings{section}-{t}-{l}"), app(theme, lang), WINDOW, |a| {

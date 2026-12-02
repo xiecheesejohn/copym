@@ -53,6 +53,8 @@ copym 是一个剪贴板历史管理器，支持 Linux、Windows、macOS 和安�
 | `m` + 字母 | 放进对应的固定分组 |
 | `'` + 字母、`Tab`、`Ctrl+1…9` | 切换分组 |
 | `o` | 打开链接或文件路径 |
+| `l` | 进入详情：`j`/`k` 滚动，`/` 只在详情里搜索，`n`/`N` 跳转，`h`/`Esc` 返回 |
+| `e` | 编辑备注（搜索时也会搜备注） |
 | `Space` | 操作菜单 |
 | `:` | 命令，如 `:restart`、`:set bg=dark`、`:set lang=en` |
 | `?` | 查看全部按键和命令 |
@@ -174,6 +176,8 @@ Start at login: turn it on in the settings (`Ctrl+,` in the popup, `⌘,` on mac
 | `m` + letter | Put into that pin group |
 | `'` + letter, `Tab`, `Ctrl+1…9` | Switch group |
 | `o` | Open a link or path |
+| `l` | Into the detail: `j`/`k` scroll, `/` find in it, `n`/`N` jump, `h`/`Esc` back |
+| `e` | Edit the note (search finds notes too) |
 | `Space` | Action menu |
 | `:` | Commands such as `:restart`, `:set bg=dark`, `:set lang=zh` |
 | `?` | All keys and commands |

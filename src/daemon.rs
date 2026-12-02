@@ -86,6 +86,10 @@ impl Shared {
                     self.store.lock().unwrap().toggle_pin(id)?;
                     Response::Ok
                 }
+                Request::SetNote { id, note } => {
+                    self.store.lock().unwrap().set_note(id, &note)?;
+                    Response::Ok
+                }
                 Request::SetPin { id, board } => {
                     self.store.lock().unwrap().set_pin(id, board)?;
                     Response::Ok
@@ -318,7 +322,71 @@ impl Shared {
     }
 }
 
+/// Set on a daemon started by [`crash_restart`]: wait for the old one to go.
+const RESPAWN_ENV: &str = "COPYM_RESPAWNED";
+/// No automatic restart when the last one was this recent (a crash loop).
+const RESPAWN_MIN_GAP: i64 = 60;
+
+fn log_time() -> String {
+    crate::gui::abs_time(crate::model::now_secs(), crate::gui::local_offset())
+}
+
+/// Release builds abort on a panic, which takes the whole daemon down - and
+/// with it the hotkey, so another clipboard manager's shortcut wins. Log
+/// what happened (time, thread, place, backtrace) and start a new daemon.
+fn install_crash_handler() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        eprintln!("copym: [{}] daemon crashed in thread '{thread}': {info}", log_time());
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        // with unwinding only that thread ends; the daemon lives on
+        if cfg!(panic = "abort") {
+            crash_restart();
+        }
+    }));
+    #[cfg(debug_assertions)]
+    if std::env::var_os("COPYM_CRASH_TEST").is_some() && std::env::var_os(RESPAWN_ENV).is_none() {
+        std::thread::Builder::new()
+            .name("crash-test".into())
+            .spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                panic!("crash test");
+            })
+            .ok();
+    }
+}
+
+fn crash_restart() {
+    let stamp = config::log_path().with_file_name("last-crash-restart");
+    let now = crate::model::now_secs();
+    let last = std::fs::read_to_string(&stamp).ok().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+    if now - last < RESPAWN_MIN_GAP {
+        eprintln!("copym: crashed again within {RESPAWN_MIN_GAP}s - not restarting");
+        return;
+    }
+    let _ = std::fs::write(&stamp, now.to_string());
+    match start_daemon(&[(RESPAWN_ENV, "1")]) {
+        Ok(()) => eprintln!("copym: restarting the daemon"),
+        Err(e) => eprintln!("copym: cannot restart the daemon: {e}"),
+    }
+}
+
 pub fn run() -> Result<(), String> {
+    install_crash_handler();
+    if std::env::var_os(RESPAWN_ENV).is_some() {
+        // the crashed daemon may still be on its way out
+        for _ in 0..50 {
+            if ipc::Client::connect().is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if crate::autostart::is_enabled() {
+        // older versions wrote a login item without a log file
+        let _ = crate::autostart::set(true);
+    }
     if ipc::Client::connect().is_ok() {
         eprintln!("copym: daemon already running");
         return Ok(());
@@ -345,7 +413,7 @@ pub fn run() -> Result<(), String> {
     };
     // COPYM_NO_MONITOR: developer aid for running a second, sync-only instance.
     let monitor = if std::env::var_os("COPYM_NO_MONITOR").is_some() { clip::null_monitor(tx) } else { clip::start(tx, opts)? };
-    eprintln!("copym: daemon started, backend = {}", monitor.backend);
+    eprintln!("copym: [{}] daemon {} started, backend = {}", log_time(), env!("CARGO_PKG_VERSION"), monitor.backend);
 
     let ocr = Ocr::detect(&cfg);
     match &ocr {
@@ -676,7 +744,7 @@ pub fn ensure_running() -> Result<(), String> {
     if ipc::Client::connect().is_ok() {
         return Ok(());
     }
-    start_daemon()?;
+    start_daemon(&[])?;
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(60));
         if ipc::Client::connect().is_ok() {
@@ -699,14 +767,17 @@ fn app_bundle() -> Option<std::path::PathBuf> {
 /// app bundle: privacy permissions (Accessibility, for pasting) belong to the
 /// app that started a process chain, so a daemon started from a terminal
 /// would need Terminal to have the permission instead of copym.
-fn start_daemon() -> Result<(), String> {
+fn start_daemon(env: &[(&str, &str)]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if let Some(app) = app_bundle() {
         let mut cmd = Command::new("/usr/bin/open");
         // -n: a new instance even while one runs (the popup, `copym restart`)
         // -g: stay in the background
         cmd.arg("-n").arg("-g").arg("--stderr").arg(config::log_path());
-        for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with("COPYM_")) {
+        for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with("COPYM_") && k != RESPAWN_ENV) {
+            cmd.arg("--env").arg(format!("{k}={v}"));
+        }
+        for (k, v) in env {
             cmd.arg("--env").arg(format!("{k}={v}"));
         }
         cmd.arg(&app).arg("--args").arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -716,12 +787,16 @@ fn start_daemon() -> Result<(), String> {
         }
         eprintln!("copym: open {} failed ({status}), starting directly", app.display());
     }
-    spawn_detached("daemon")
+    spawn_detached_env("daemon", env)
 }
 
 /// Run `copym <arg>` in the background, detached from this process (it
 /// outlives us: `restart` stops the daemon that the popup belongs to).
 pub fn spawn_detached(arg: &str) -> Result<(), String> {
+    spawn_detached_env(arg, &[])
+}
+
+fn spawn_detached_env(arg: &str, env: &[(&str, &str)]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -730,7 +805,10 @@ pub fn spawn_detached(arg: &str) -> Result<(), String> {
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
     let mut cmd = Command::new(exe);
-    cmd.arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+    cmd.arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).env_remove(RESPAWN_ENV);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

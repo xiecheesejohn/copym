@@ -413,3 +413,30 @@ fn body_formats() {
     lz4.extend(lz4_flex::compress_prepend_size(long.as_bytes()));
     assert_eq!(decode(&lz4), long);
 }
+
+#[test]
+fn notes_are_searchable_and_follow_the_item() {
+    let p = tmp("notes");
+    let mut s = Store::open(&p, 100).unwrap();
+    let id = s.insert(Content::Text("ssh deploy@10.0.0.7".into()), None).unwrap();
+    s.insert(Content::Text("something else".into()), None).unwrap();
+    s.set_note(id, "  生产服务器 prod  ").unwrap();
+    let hit = s.list(&q("生产服务器"), Filter::All, 10);
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].note.as_deref(), Some("生产服务器 prod"));
+    assert_eq!(s.list(&q("PROD"), Filter::All, 10).len(), 1);
+    // copying it again moves it to the top with its note
+    let new = s.insert(Content::Text("ssh deploy@10.0.0.7".into()), None).unwrap();
+    assert_ne!(new, id);
+    assert_eq!(s.list(&q("prod"), Filter::All, 10)[0].id, new);
+    // an empty note removes it
+    s.set_note(new, " ").unwrap();
+    assert!(s.list(&q("prod"), Filter::All, 10).is_empty());
+    assert_eq!(s.list(&q(""), Filter::All, 10)[0].note, None);
+    // deleted with the item
+    s.set_note(new, "x note").unwrap();
+    s.delete(new).unwrap();
+    let left: i64 = s.db.query_row("SELECT count(*) FROM note", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    rm(&p);
+}

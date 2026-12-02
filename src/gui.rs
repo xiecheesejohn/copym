@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 mod settings;
 mod vim;
 use vim::Mode;
+mod detail;
+use detail::DetailView;
+mod note;
+use note::NoteEdit;
 #[cfg(test)]
 mod shots;
 use settings::Settings;
@@ -614,6 +618,10 @@ struct App {
     autostart: bool,
     thumbs: HashMap<u64, Option<TextureHandle>>,
     detail: Option<(u64, Detail)>,
+    /// Keyboard / find state of the detail pane.
+    dview: DetailView,
+    /// Note being edited.
+    note_edit: Option<NoteEdit>,
     had_focus: bool,
     scroll_to_selected: bool,
     scroll_offset: f32,
@@ -680,6 +688,7 @@ enum Act {
     Copy,
     Pin,
     PinTo(u32),
+    Note,
     OpenUrl(String),
     OpenPath(String),
     Delete,
@@ -784,6 +793,8 @@ impl App {
             autostart: crate::autostart::is_enabled(),
             thumbs: HashMap::new(),
             detail: None,
+            dview: DetailView::default(),
+            note_edit: None,
             had_focus: false,
             scroll_to_selected: false,
             scroll_offset: 0.0,
@@ -1163,6 +1174,8 @@ impl App {
                     rows.push(act(Act::PinTo(b), ic::PIN, tf!("放进「{name}」", "put into “{name}”"), &hint));
                 }
             }
+            let note_label = if m.note.is_some() { t!("编辑备注…", "edit note…") } else { t!("添加备注…", "add a note…") };
+            rows.push(act(Act::Note, ic::TEXT_CURSOR_INPUT, note_label.into(), "e"));
             rows.push(act(Act::Delete, ic::TRASH_2, t!("删除", "delete").into(), "d"));
             if let Some(app) = m.source.as_deref().filter(|a| self.is_local_app(a)) {
                 rows.push(act(Act::IgnoreApp(app.to_string()), ic::BAN, tf!("不再记录「{app}」的复制", "stop recording “{app}”"), "b"));
@@ -1288,6 +1301,7 @@ impl App {
                 self.refresh_sync();
             }
             Act::Groups => self.editor = Some(Editor::new(&self.groups, self.group)),
+            Act::Note => self.edit_note(),
             Act::IgnoreApp(app) => {
                 let mut apps = self.cfg.ignore_apps.clone();
                 apps.push(app.clone());
@@ -1618,7 +1632,12 @@ impl App {
                                 .filter(|t| !t.is_empty() && t != t!("(空白)", "(blank)"))
                                 .unwrap_or_else(|| tf!("图片 {}×{}", "image {}×{}", meta.width, meta.height)),
                         };
-                        let mut job = LayoutJob::single_section(title, TextFormat { font_id: FontId::proportional(13.0), color: if selected { pal.accent } else { pal.text }, ..Default::default() });
+                        let mut job = LayoutJob::default();
+                        if let Some(n) = meta.note.as_deref() {
+                            job.append(&one_line(n), 0.0, TextFormat { font_id: FontId::proportional(13.0), color: pal.tint(TextKind::Json), ..Default::default() });
+                            job.append(" · ", 0.0, TextFormat { font_id: FontId::proportional(13.0), color: pal.faint, ..Default::default() });
+                        }
+                        job.append(&title, 0.0, TextFormat { font_id: FontId::proportional(13.0), color: if selected { pal.accent } else { pal.text }, ..Default::default() });
                         job.wrap.max_width = (right - x).max(30.0);
                         job.wrap.max_rows = 1;
                         job.wrap.break_anywhere = true;
@@ -1629,6 +1648,7 @@ impl App {
 
                         if resp.clicked() {
                             self.selected = i;
+                            self.dview.focused = false;
                         }
                         if resp.double_clicked() {
                             action = Some(Action::Activate(i, self.cfg.paste_on_enter));
@@ -1704,7 +1724,7 @@ impl App {
             ui.set_min_size(ui.available_size());
             ui.spacing_mut().item_spacing.y = 0.0; // rows below are measured exactly
             // a short window: the content wins, the info table goes
-            let show_meta = ui.available_height() >= meta_h + 120.0;
+            let show_meta = ui.available_height() >= meta_h + 120.0 && !(self.dview.focused && self.dview.id == meta.id);
             if !show_meta {
                 meta_h = 0.0;
             }
@@ -1713,8 +1733,22 @@ impl App {
                 ui.set_min_size(body);
                 ui.set_max_height(body.y);
                 ui.spacing_mut().item_spacing.y = 6.0;
+                if let Some(n) = &meta.note {
+                    egui::Frame::new().fill(pal.tint(TextKind::Json).gamma_multiply(0.12)).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new(crate::icons::TEXT_CURSOR_INPUT).font(icon_font(12.5)).color(pal.tint(TextKind::Json)));
+                            ui.add(egui::Label::new(RichText::new(n).size(12.5).color(pal.tint(TextKind::Json))).wrap().selectable(true));
+                        });
+                    });
+                }
                 self.preview_body(ui, pal, &meta, kind);
             });
+            let body_rect = Rect::from_min_size(ui.min_rect().min, body);
+            if meta.kind == Kind::Text && ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(body_rect) && !self.dview.focused {
+                self.focus_detail(&ctx);
+            }
             if !show_meta {
                 return;
             }
@@ -1775,6 +1809,8 @@ impl App {
             }
             Detail::Text { body, .. } => {
                 let body = body.clone();
+                let pager = self.dview.id == id && (self.dview.focused || !self.dview.find.is_empty());
+                let kind = if pager { TextKind::Plain } else { kind };
                 match kind {
                     TextKind::Color => color_preview(ui, pal, &body),
                     TextKind::Url => url_preview(ui, pal, body.trim()),
@@ -1795,17 +1831,8 @@ impl App {
                         }
                     }
                     _ => {
-                        let mono = matches!(kind, TextKind::Json | TextKind::Code);
-                        let shown: String = body.chars().take(50_000).collect();
-                        egui::ScrollArea::both().auto_shrink([false, false]).id_salt(("preview", id)).show(ui, |ui| {
-                            let text = if mono {
-                                RichText::new(shown).font(FontId::monospace(12.5))
-                            } else {
-                                RichText::new(shown).size(13.5)
-                            };
-                            let label = egui::Label::new(text.color(pal.text)).selectable(true);
-                            ui.add(if mono { label.extend() } else { label.wrap() });
-                        });
+                        let mono = matches!(self.detail.as_ref().map(|(_, d)| d), Some(Detail::Text { kind: TextKind::Json | TextKind::Code, .. }));
+                        self.text_view(ui, pal, id, &body, mono);
                     }
                 }
             }
@@ -2257,12 +2284,45 @@ impl App {
             Mode::Normal => (" NORMAL ", pal.accent),
             Mode::Insert => (" INSERT ", pal.tint(TextKind::Url)),
             Mode::Command => (" COMMAND ", pal.tint(TextKind::Json)),
+            Mode::Detail => (" DETAIL ", pal.tint(TextKind::Path)),
         };
         let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), pal.on_accent);
         let block = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - 10.0), Vec2::new(g.size().x + 4.0, 20.0));
         ui.painter().rect_filled(block, 0, color);
         ui.painter().galley(Pos2::new(block.left() + 2.0, block.center().y - g.size().y / 2.0), g, pal.on_accent);
 
+        if mode == Mode::Detail && (self.dview.finding || !self.dview.find.is_empty()) {
+            let r = Rect::from_min_max(Pos2::new(block.right() + 10.0, rect.top() + 6.0), Pos2::new(rect.right() - 12.0, rect.bottom() - 6.0));
+            let count = match (self.dview.find.is_empty(), self.dview.match_count()) {
+                (true, _) => String::new(),
+                (false, 0) => t!("无匹配", "no match").into(),
+                (false, n) => format!("{}/{n}", self.dview.current + 1),
+            };
+            let finding = self.dview.finding;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(RichText::new("/").font(FontId::proportional(13.5)).color(pal.text));
+                let cw = ui.painter().layout_no_wrap(count.clone(), FontId::proportional(12.0), pal.dim).size().x;
+                let tw = ui.painter().layout_no_wrap(self.dview.find.clone(), FontId::proportional(13.5), pal.text).size().x;
+                let edit = egui::TextEdit::singleline(&mut self.dview.find)
+                    .id(egui::Id::unique("detail-find"))
+                    .font(FontId::proportional(13.5))
+                    .text_color(pal.text)
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::ZERO)
+                    .interactive(finding)
+                    .desired_width((tw + 24.0).clamp(60.0, (ui.available_width() - cw - 220.0).max(60.0)));
+                let resp = ui.add(edit);
+                if finding {
+                    resp.request_focus();
+                }
+                ui.label(RichText::new(count).size(12.0).color(pal.dim));
+                if !finding {
+                    ui.label(RichText::new(t!("   n/N 下一个/上一个  Esc 清除", "   n/N next/prev  Esc clears")).size(11.5).color(pal.faint));
+                }
+            });
+            return;
+        }
         if let Some(cmd) = &mut self.cmdline {
             let r = Rect::from_min_max(Pos2::new(block.right() + 10.0, rect.top() + 6.0), Pos2::new(rect.right() - 12.0, rect.bottom() - 6.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)), |ui| {
@@ -2686,6 +2746,9 @@ impl App {
         if self.settings.is_some() {
             self.settings_panel(&ctx, &pal);
         }
+        if self.note_edit.is_some() {
+            self.note_dialog(&ctx, &pal);
+        }
         if self.help {
             self.help_overlay(&ctx, &pal);
         }
@@ -2927,7 +2990,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// Local time zone offset (seconds east of UTC).
-fn local_offset() -> i64 {
+pub(crate) fn local_offset() -> i64 {
     #[cfg(unix)]
     unsafe {
         let now = libc::time(std::ptr::null_mut());
@@ -2966,7 +3029,7 @@ fn civil(t: i64, tz: i64) -> (i64, u32, u32, u32, u32) {
     (y, m, d, (sod / 3600) as u32, (sod % 3600 / 60) as u32)
 }
 
-fn abs_time(t: i64, tz: i64) -> String {
+pub(crate) fn abs_time(t: i64, tz: i64) -> String {
     let (y, mo, d, h, mi) = civil(t, tz);
     format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
 }

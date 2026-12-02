@@ -11,6 +11,7 @@
 //!   read only for previews, search hits and rule checks).
 //! * `blob`  : PNG payloads and thumbnails.
 //! * `ocr`   : text recognized in images ("" = processed, nothing found).
+//! * `note`  : notes typed by the user (searched like the text, not synced).
 //! * `fts`   : FTS5 trigram index over text / OCR text / source app. It is
 //!   contentless with `detail=none` (row ids only, no positions), which keeps
 //!   it near the size of the text itself; every candidate is checked again
@@ -87,6 +88,7 @@ CREATE INDEX IF NOT EXISTS items_pinned ON items(id) WHERE pinned != 0;
 CREATE TABLE IF NOT EXISTS body(id INTEGER PRIMARY KEY, z BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS blob(id INTEGER PRIMARY KEY, png BLOB NOT NULL, thumb BLOB);
 CREATE TABLE IF NOT EXISTS ocr(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS note(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tomb(hash INTEGER PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS views(
@@ -103,8 +105,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
 ";
 
 const COLS: &str = "SELECT i.id, i.kind, i.created, i.pinned, i.hash, i.chars, i.lines, i.bytes, i.width, i.height, i.source";
-const WITH_TEXT: &str = ", b.z, o.text FROM items i LEFT JOIN body b ON b.id = i.id LEFT JOIN ocr o ON o.id = i.id";
-const NO_TEXT: &str = ", NULL, NULL FROM items i";
+const WITH_TEXT: &str =
+    ", b.z, o.text, n.text FROM items i LEFT JOIN body b ON b.id = i.id LEFT JOIN ocr o ON o.id = i.id LEFT JOIN note n ON n.id = i.id";
+const NO_TEXT: &str = ", NULL, NULL, n.text FROM items i LEFT JOIN note n ON n.id = i.id";
 
 type R<T> = Result<T, String>;
 
@@ -146,6 +149,7 @@ impl Row {
                 height: r.get(9)?,
                 source: r.get(10)?,
                 ocr: if with_text { r.get(12)? } else { None },
+                note: r.get(13)?,
             },
             z: if with_text { r.get(11)? } else { None },
             loaded: with_text,
@@ -167,6 +171,10 @@ impl Row {
 
     fn source(&self) -> &str {
         self.meta.source.as_deref().unwrap_or("")
+    }
+
+    fn note(&self) -> &str {
+        self.meta.note.as_deref().unwrap_or("")
     }
 
     fn into_meta(self) -> ItemMeta {
@@ -249,8 +257,8 @@ impl Query {
     fn matches(&self, row: &Row) -> bool {
         match self {
             Query::All => true,
-            Query::Terms(terms) => terms.iter().all(|t| contains_ci(row.haystack(), t) || contains_ci(row.source(), t)),
-            Query::Regex(re) => re.is_match(row.haystack()) || re.is_match(row.source()),
+            Query::Terms(terms) => terms.iter().all(|t| contains_ci(row.haystack(), t) || contains_ci(row.source(), t) || contains_ci(row.note(), t)),
+            Query::Regex(re) => re.is_match(row.haystack()) || re.is_match(row.source()) || re.is_match(row.note()),
         }
     }
 
@@ -517,6 +525,25 @@ impl Store {
         self.write(id, content, source, created, 0, None, None).map(Some)
     }
 
+    fn note_of(&self, id: u64) -> R<Option<String>> {
+        self.db.query_row("SELECT text FROM note WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)
+    }
+
+    /// Set the note of an item (empty = remove it).
+    pub fn set_note(&mut self, id: u64, note: &str) -> R<()> {
+        let note = note.trim();
+        let tx = self.db.transaction().map_err(e)?;
+        let Some(row) = fetch_rows(&tx, &[id], true)?.into_iter().next() else { return Ok(()) };
+        if note.is_empty() {
+            tx.execute("DELETE FROM note WHERE id = ?1", [id as i64]).map_err(e)?;
+        } else {
+            tx.execute("INSERT OR REPLACE INTO note(id, text) VALUES (?1, ?2)", params![id as i64, note]).map_err(e)?;
+        }
+        tx.execute("DELETE FROM fts WHERE rowid = ?1", [id as i64]).map_err(e)?;
+        fts_insert(&tx, id, row.haystack(), row.meta.source.as_deref())?;
+        tx.commit().map_err(e)
+    }
+
     fn ocr_of(&self, id: u64) -> R<Option<String>> {
         self.db.query_row("SELECT text FROM ocr WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)
     }
@@ -548,6 +575,10 @@ impl Store {
             hash,
             ocr,
             board,
+            note: match replaces {
+                Some(old) => self.note_of(old)?,
+                None => None,
+            },
         };
         let text = match &content {
             Content::Text(t) => {
@@ -614,6 +645,9 @@ impl Store {
         }
         if let Some(o) = &meta.ocr {
             tx.execute("INSERT OR REPLACE INTO ocr(id, text) VALUES (?1, ?2)", params![id as i64, o]).map_err(e)?;
+        }
+        if let Some(n) = &meta.note {
+            tx.execute("INSERT OR REPLACE INTO note(id, text) VALUES (?1, ?2)", params![id as i64, n]).map_err(e)?;
         }
         let indexed = text.or(meta.ocr.as_deref()).unwrap_or("");
         fts_insert(&tx, id, indexed, meta.source.as_deref())?;
@@ -1185,7 +1219,7 @@ impl Store {
         let keep = self.collect_pinned_for_index()?;
         let tx = self.db.transaction().map_err(e)?;
         tx.execute("DELETE FROM items WHERE pinned = 0", []).map_err(e)?;
-        for t in ["body", "blob", "ocr", "members"] {
+        for t in ["body", "blob", "ocr", "note", "members"] {
             tx.execute(&format!("DELETE FROM {t} WHERE id NOT IN (SELECT id FROM items)"), []).map_err(e)?;
         }
         // rebuilding the index from the few pinned items beats deleting row by row
@@ -1379,9 +1413,16 @@ impl Store {
     }
 }
 
+/// Index an item; its note (if any) is indexed with the source app.
 fn fts_insert(tx: &Transaction, id: u64, text: &str, source: Option<&str>) -> R<()> {
+    let note: Option<String> =
+        tx.prepare_cached("SELECT text FROM note WHERE id = ?1").and_then(|mut st| st.query_row([id as i64], |r| r.get(0)).optional()).map_err(e)?;
+    let source = match note {
+        Some(n) => format!("{}\n{n}", source.unwrap_or("")),
+        None => source.unwrap_or("").to_string(),
+    };
     tx.prepare_cached("INSERT INTO fts(rowid, text, source) VALUES (?1, ?2, ?3)")
-        .and_then(|mut st| st.execute(params![id as i64, text, source.unwrap_or("")]))
+        .and_then(|mut st| st.execute(params![id as i64, text, source]))
         .map(|_| ())
         .map_err(e)
 }
@@ -1397,7 +1438,7 @@ fn delete_rows(tx: &Transaction, ids: &[u64]) -> R<(u64, u64)> {
             n += 1;
             ni += (k == 1) as u64;
         }
-        for sql in ["DELETE FROM body WHERE id = ?1", "DELETE FROM blob WHERE id = ?1", "DELETE FROM ocr WHERE id = ?1", "DELETE FROM fts WHERE rowid = ?1"] {
+        for sql in ["DELETE FROM body WHERE id = ?1", "DELETE FROM blob WHERE id = ?1", "DELETE FROM ocr WHERE id = ?1", "DELETE FROM note WHERE id = ?1", "DELETE FROM fts WHERE rowid = ?1"] {
             tx.prepare_cached(sql).and_then(|mut st| st.execute([id])).map_err(e)?;
         }
     }

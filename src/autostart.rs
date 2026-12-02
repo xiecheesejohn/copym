@@ -47,7 +47,10 @@ fn imp(enabled: bool, exe: &str) -> Result<String, String> {
     let path = dir.join("io.github.copym.plist");
     if enabled {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let exe = exe.replace('&', "&amp;").replace('<', "&lt;");
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
+        let exe = esc(exe);
+        // crashes and messages of a daemon started at login go to the log too
+        let log = esc(&crate::config::log_path().to_string_lossy());
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -57,6 +60,8 @@ fn imp(enabled: bool, exe: &str) -> Result<String, String> {
   <key>ProgramArguments</key><array><string>{exe}</string><string>daemon</string></array>
   <key>RunAtLoad</key><true/>
   <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
 </dict>
 </plist>
 "#
