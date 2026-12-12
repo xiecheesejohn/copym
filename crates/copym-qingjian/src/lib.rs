@@ -401,6 +401,9 @@ impl Replica for CopymReplica {
                 let (id, at) = match known {
                     // came from Qingjian in another format: never offered back
                     Some(e) if e.converted => continue,
+                    // deleted in Qingjian and not copied again here: reported
+                    // as Qingjian has it (below), so neither side wants it
+                    Some(e) if e.stamp.deleted && e.local == Some(created) => continue,
                     Some(e) => (e.stamp.id.clone(), local_at(&e, created)),
                     None => match self.id_of(hash) {
                         Some(id) => (id, created * 1000),
@@ -415,7 +418,7 @@ impl Replica for CopymReplica {
             .entries
             .values()
             .filter(|e| !live.contains_key(&e.stamp.id))
-            .map(|e| Stamp { forgotten: true, deleted: false, ..e.stamp.clone() })
+            .map(|e| Stamp { forgotten: true, ..e.stamp.clone() })
             .collect();
         out.extend(live.into_values());
         Ok(out)
@@ -455,7 +458,7 @@ impl Replica for CopymReplica {
             }
         } else if let Some(old) = self.ledger.lock().unwrap().entries.get(&stamp.id) {
             // a deletion in Qingjian deletes nothing here; keep what we know
-            entry = Entry { stamp: Stamp { deleted: false, ..stamp }, ..old.clone() };
+            entry = Entry { stamp, ..old.clone() };
         }
         self.ledger.lock().unwrap().put(entry).map_err(|e| SyncError::Storage(e.to_string()))
     }
@@ -464,7 +467,14 @@ impl Replica for CopymReplica {
 /// The time to report for an item exchanged before: Qingjian's (in ms) while
 /// copym's is unchanged, copym's once it was copied again here.
 fn local_at(e: &Entry, created: i64) -> i64 {
-    if e.local == Some(created) { e.stamp.at } else { (created * 1000).max(e.stamp.at) }
+    if e.local == Some(created) {
+        e.stamp.at
+    } else if e.stamp.deleted {
+        // copied again after Qingjian deleted it: newer than the deletion
+        (created * 1000).max(e.stamp.at + 1)
+    } else {
+        (created * 1000).max(e.stamp.at)
+    }
 }
 
 /// A Qingjian record as copym content: texts as they are, images as PNG.
@@ -736,6 +746,26 @@ mod tests {
         qj.notify_changed();
         std::thread::sleep(Duration::from_millis(1000));
         assert_eq!((link.status().received, link.status().sent), (got, sent));
+
+        // deleted in Qingjian: kept here, stays deleted there, and settles
+        {
+            let mut m = items.0.lock().unwrap();
+            let r = m.values().find(|r| r.text == "from yesterday").unwrap().clone();
+            let stamp = Stamp { at: now_secs() * 1000 + 5000, ..r.stamp.clone() };
+            m.insert(r.stamp.id.clone(), Record::tombstone(stamp, RecordKind::Text));
+        }
+        qj.notify_changed();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(sink.texts().contains(&"from yesterday".to_string()));
+        let lines = || std::fs::read_to_string(dir.join("qingjian/received.jsonl")).unwrap().lines().count();
+        let before = lines();
+        for _ in 0..3 {
+            link.sync_now();
+            qj.notify_changed();
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        assert_eq!(lines(), before, "the deletion is not fetched again and again");
+        assert!(items.0.lock().unwrap().values().any(|r| r.stamp.deleted), "not undone in Qingjian");
     }
 
     fn tmp(name: &str) -> PathBuf {

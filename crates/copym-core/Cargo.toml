@@ -1,6 +1,6 @@
 [package]
 name = "copym-core"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 description = "History store and content model shared by copym desktop and Android"
 license = "GPL-3.0-or-later"
