@@ -26,7 +26,7 @@ pub use identity::{hex, Identity};
 pub use protocol::{ItemKind, SyncItem};
 
 use channel::{handshake, read_raw, split, write_raw, SecureSender};
-use protocol::{Msg, PairAck, PairOffer, PROTO_VERSION};
+use protocol::{Msg, PairAck, PairOffer, FEATURES, FEATURE_NOTES, PROTO_VERSION};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -59,6 +59,16 @@ pub trait Host: Send + Sync + 'static {
     fn receive(&self, item: SyncItem, from: &str);
     /// Items deleted on another device: (hash, deleted_at).
     fn receive_delete(&self, deleted: &[(u64, i64)]);
+    /// Notes of recent items, including removed ones: (hash, note, changed_at).
+    fn notes(&self) -> Vec<(u64, String, i64)> {
+        Vec::new()
+    }
+    /// The note of one item, if it has one (sent after the item).
+    fn note_of(&self, _hash: u64) -> Option<(String, i64)> {
+        None
+    }
+    /// Notes changed on another device; the newer change wins.
+    fn receive_notes(&self, _notes: &[(u64, String, i64)]) {}
 }
 
 pub struct Config {
@@ -107,6 +117,8 @@ struct Peer {
     dialer: [u8; 16],
     tx: mpsc::Sender<Arc<Vec<u8>>>,
     closer: TcpStream,
+    /// Optional features the peer announced ([`protocol::FEATURES`]).
+    features: u32,
 }
 
 struct Pairing {
@@ -242,6 +254,18 @@ impl Engine {
     pub fn broadcast_delete(&self, deleted: Vec<(u64, i64)>) {
         if !deleted.is_empty() {
             self.broadcast(&Msg::Delete(deleted));
+        }
+    }
+
+    /// Propagate note changes: (hash, note, changed_at); empty = removed.
+    pub fn broadcast_notes(&self, notes: Vec<(u64, String, i64)>) {
+        if notes.is_empty() {
+            return;
+        }
+        let Ok(bytes) = postcard::to_stdvec(&Msg::Notes(notes)) else { return };
+        let bytes = Arc::new(bytes);
+        for p in self.inner.peers.lock().unwrap().values().filter(|p| p.features & FEATURE_NOTES != 0) {
+            let _ = p.tx.send(bytes.clone());
         }
     }
 
@@ -503,10 +527,15 @@ impl Engine {
         let closer = stream.try_clone()?;
         let (mut tx, mut rx) = split(stream, state)?;
         let me = self.inner.identity.lock().unwrap().device_id;
-        tx.send(&Msg::Hello { device_id: me, name: self.inner.cfg.device_name.clone(), proto: PROTO_VERSION })?;
-        let Msg::Hello { device_id, name, proto } = rx.recv()? else {
+        let mut hello = postcard::to_stdvec(&Msg::Hello { device_id: me, name: self.inner.cfg.device_name.clone(), proto: PROTO_VERSION }).map_err(io::Error::other)?;
+        hello.extend(postcard::to_stdvec(&FEATURES).map_err(io::Error::other)?);
+        tx.send_bytes(&hello)?;
+        let bytes = rx.recv_bytes()?;
+        let (Msg::Hello { device_id, name, proto }, rest) = postcard::take_from_bytes::<Msg>(&bytes).map_err(io::Error::other)? else {
             return Err(io::Error::other("protocol error: expected hello"));
         };
+        // older versions send nothing after the hello
+        let features = postcard::from_bytes::<u32>(rest).unwrap_or(0);
         if proto != PROTO_VERSION {
             return Err(io::Error::other(format!("{name} uses an incompatible protocol version {proto}")));
         }
@@ -528,7 +557,7 @@ impl Engine {
                 }
                 let _ = existing.closer.shutdown(std::net::Shutdown::Both);
             }
-            peers.insert(device_id, Peer { name: name.clone(), addr, conn_id, dialer, tx: msg_tx.clone(), closer: closer.try_clone()? });
+            peers.insert(device_id, Peer { name: name.clone(), addr, conn_id, dialer, tx: msg_tx.clone(), closer: closer.try_clone()?, features });
         }
         log(format!("connected to {name} ({addr})"));
 
@@ -538,6 +567,13 @@ impl Engine {
         // Catch-up: tell the peer what we have and what we deleted.
         let host = self.inner.host.clone();
         send_msg(&msg_tx, &Msg::Inventory { items: host.inventory(), deleted: host.tombstones() });
+        let notes_ok = features & FEATURE_NOTES != 0;
+        if notes_ok {
+            let notes = host.notes();
+            if !notes.is_empty() {
+                send_msg(&msg_tx, &Msg::Notes(notes));
+            }
+        }
 
         let result = loop {
             let msg: Msg = match rx.recv() {
@@ -556,11 +592,16 @@ impl Engine {
                     for h in hashes {
                         if let Some(item) = host.fetch(h) {
                             send_msg(&msg_tx, &Msg::Item(item));
+                            // its note follows (the catch-up notes came before the item)
+                            if let Some((note, at)) = host.note_of(h).filter(|_| notes_ok) {
+                                send_msg(&msg_tx, &Msg::Notes(vec![(h, note, at)]));
+                            }
                         }
                     }
                 }
                 Msg::Item(item) => host.receive(item, &name),
                 Msg::Delete(d) => host.receive_delete(&d),
+                Msg::Notes(n) => host.receive_notes(&n),
                 Msg::Ping | Msg::Hello { .. } => {}
             }
         };

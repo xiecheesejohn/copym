@@ -36,19 +36,19 @@ class SyncService : Service() {
         }
         Core.init(this)
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "后台同步", NotificationManager.IMPORTANCE_MIN))
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, tr("后台同步", "Background sync"), NotificationManager.IMPORTANCE_MIN))
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
         )
         val n = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("copym 正在同步")
-            .setContentText("局域网剪贴板同步在后台运行")
+            .setContentTitle(tr("copym 正在同步", "copym is syncing"))
+            .setContentText(tr("局域网剪贴板同步在后台运行", "LAN clipboard sync is running in the background"))
             .setContentIntent(open)
             .addAction(
                 Notification.Action.Builder(
                     null,
-                    "退出",
+                    tr("退出", "Quit"),
                     PendingIntent.getService(
                         this, 1, Intent(this, SyncService::class.java).setAction(ACTION_QUIT), PendingIntent.FLAG_IMMUTABLE,
                     ),
@@ -120,7 +120,7 @@ class CaptureActivity : Activity() {
                 val msg = when {
                     uri != null && intent.type?.startsWith("image/") == true -> Clip.saveImage(app, uri)
                     !text.isNullOrEmpty() -> Clip.saveText(text)
-                    else -> "没有可保存的内容"
+                    else -> tr("没有可保存的内容", "Nothing to save")
                 }
                 // Finish only afterwards: the URI grant lives as long as this activity.
                 runOnUiThread {

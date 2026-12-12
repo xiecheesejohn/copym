@@ -21,6 +21,8 @@ data class Item(
     val pinned: Boolean,
     val source: String?,
     val ocr: String?,
+    /** Note typed by the user. */
+    val note: String? = null,
 )
 
 data class Peer(val name: String, val addr: String)
@@ -44,7 +46,7 @@ fun parseItems(json: String): List<Item> {
         Item(
             id = o.getLong("id"),
             type = o.optString("type", "plain"),
-            label = o.optString("label", "文本"),
+            label = o.optString("label", tr("文本", "Text")),
             color = if (o.has("color") && !o.isNull("color")) o.getLong("color") else null,
             isImage = o.getString("kind") == "image",
             preview = o.getString("preview"),
@@ -57,6 +59,7 @@ fun parseItems(json: String): List<Item> {
             pinned = o.getBoolean("pinned"),
             source = o.str("source"),
             ocr = o.str("ocr"),
+            note = o.str("note"),
         )
     }
 }
@@ -172,7 +175,7 @@ fun parseDetail(json: String): Detail {
     val values = color?.optJSONArray("values")
     return Detail(
         type = o.getString("type"),
-        label = o.optString("label", "图片"),
+        label = o.optString("label", tr("图片", "Image")),
         text = o.optString("text", ""),
         pretty = o.str("pretty"),
         colorArgb = color?.getLong("argb"),

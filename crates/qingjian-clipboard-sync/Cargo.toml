@@ -1,0 +1,19 @@
+[package]
+name = "qingjian-clipboard-sync"
+description = "青简剪贴板的设备间同步：配对、加密通道、合并与局域网发现（取自青简输入法，见 README.md）"
+version = "0.1.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://gitlab.com/qingjian-team/qingjian"
+publish = false
+
+[dependencies]
+if-addrs = "0.15"
+mdns-sd = "0.22.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11"
+snow = { version = "0.10.2", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+spake2 = "0.4"
+thiserror = "2.0.20"
+tracing = "0.1.44"

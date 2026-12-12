@@ -440,3 +440,65 @@ fn notes_are_searchable_and_follow_the_item() {
     assert_eq!(left, 0);
     rm(&p);
 }
+
+#[test]
+fn editing_keeps_the_place_pin_and_note() {
+    let p = tmp("edit");
+    let mut s = Store::open(&p, 100).unwrap();
+    let id = s.insert(Content::Text("helo wrold".into()), Some("term".into())).unwrap();
+    let other = s.insert(Content::Text("hello world".into()), None).unwrap();
+    s.insert(Content::Text("newest".into()), None).unwrap();
+    s.set_note(id, "typo").unwrap();
+    s.set_pin(id, 1).unwrap();
+    let old_hash = s.hash_of(id).unwrap();
+    // unchanged text: nothing to do
+    assert!(s.edit_text(id, "helo wrold".into()).unwrap().is_empty());
+    // the edit equals another item: that one is folded into the edited one
+    let tombs = s.edit_text(id, "hello world".into()).unwrap();
+    assert_eq!(tombs.len(), 1);
+    assert_eq!(tombs[0].0, old_hash);
+    assert_eq!(s.len(), 2);
+    assert!(s.get(other).unwrap().is_none());
+    match s.get(id).unwrap() {
+        Some(Content::Text(t)) => assert_eq!(t, "hello world"),
+        c => panic!("{c:?}"),
+    }
+    let m = s.list(&q("hello"), Filter::All, 10);
+    assert_eq!(m.len(), 1);
+    assert_eq!((m[0].id, m[0].board, m[0].note.as_deref(), m[0].source.as_deref()), (id, 1, Some("typo"), Some("term")));
+    assert_eq!(m[0].lines, 1);
+    assert!(s.list(&q("wrold"), Filter::All, 10).is_empty());
+    // the old text stays deleted for sync
+    assert!(s.sync_missing(&[(old_hash, 0)]).is_empty());
+    assert_eq!(s.list(&q(""), Filter::All, 10)[0].preview, "newest");
+    assert!(s.edit_text(id, String::new()).is_err());
+    rm(&p);
+}
+
+#[test]
+fn notes_sync_newest_change_wins() {
+    let p = tmp("note-sync");
+    let mut s = Store::open(&p, 100).unwrap();
+    let id = s.insert(Content::Text("shared text".into()), None).unwrap();
+    let hash = s.hash_of(id).unwrap();
+    let (h, n, at) = s.set_note(id, " mine ").unwrap().unwrap();
+    assert_eq!((h, n.as_str()), (hash, "mine"));
+    assert_eq!(s.sync_notes(10), vec![(hash, "mine".to_string(), at)]);
+    // an older change from another device loses, a newer one wins
+    assert_eq!(s.apply_notes(&[(hash, "old".into(), at - 5)]).unwrap(), 0);
+    assert_eq!(s.apply_notes(&[(hash, "theirs".into(), at + 5)]).unwrap(), 1);
+    assert_eq!(s.list(&q("theirs"), Filter::All, 10).len(), 1);
+    // a removal travels as an empty note
+    assert_eq!(s.apply_notes(&[(hash, String::new(), at + 6)]).unwrap(), 1);
+    assert_eq!(s.list(&q(""), Filter::All, 10)[0].note, None);
+    assert_eq!(s.sync_note_of(hash), Some((String::new(), at + 6)));
+    // a later local change stamps after the newest one seen
+    let (_, _, at2) = s.set_note(id, "again").unwrap().unwrap();
+    assert!(at2 > at + 6);
+    // unknown items are skipped; edited text carries its note to the new hash
+    assert_eq!(s.apply_notes(&[(12345, "x".into(), at + 9)]).unwrap(), 0);
+    s.edit_text(id, "shared text, edited".into()).unwrap();
+    let nh = s.hash_of(id).unwrap();
+    assert_eq!(s.sync_note_of(nh).map(|(n, _)| n), Some("again".into()));
+    rm(&p);
+}

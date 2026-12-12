@@ -57,12 +57,43 @@ pub fn send(spec: &str) -> Result<(), String> {
     imp::send(&sc)
 }
 
+/// After a global hotkey: wait (at most `max`) until Ctrl / Shift / Alt /
+/// Super are up, so the paste keys are not mixed with the hotkey's own
+/// modifiers. Where they cannot be read (Wayland) wait a moment instead.
+pub fn wait_modifiers_released(max: std::time::Duration) {
+    let start = std::time::Instant::now();
+    loop {
+        match imp::modifiers_down() {
+            Some(false) => break,
+            None => {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                return;
+            }
+            Some(true) if start.elapsed() >= max => break,
+            Some(true) => std::thread::sleep(std::time::Duration::from_millis(15)),
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+}
+
 // ----------------------------------------------------------------- linux --
 
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{KeyName, Mod, Shortcut};
     use std::sync::Mutex;
+
+    /// X11 only (Wayland gives no global key state).
+    pub fn modifiers_down() -> Option<bool> {
+        use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask};
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+            return None;
+        }
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
+        let mask = conn.query_pointer(root).ok()?.reply().ok()?.mask;
+        Some(mask.intersects(KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4))
+    }
 
     pub fn send(sc: &Shortcut) -> Result<(), String> {
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
@@ -307,8 +338,13 @@ mod imp {
 mod imp {
     use super::{KeyName, Mod, Shortcut};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     };
+
+    pub fn modifiers_down() -> Option<bool> {
+        // Shift, Ctrl, Alt, left / right Windows key
+        Some([0x10, 0x11, 0x12, 0x5B, 0x5C].iter().any(|vk| unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000 != 0))
+    }
 
     fn input(vk: u16, up: bool, extended: bool) -> INPUT {
         let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
@@ -354,6 +390,7 @@ mod imp {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGEventSourceFlagsState(state: i32) -> u64;
         fn CGEventSourceCreate(state: i32) -> *mut c_void;
         fn CGEventCreateKeyboardEvent(source: *mut c_void, key: u16, down: bool) -> *mut c_void;
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
@@ -441,6 +478,12 @@ mod imp {
 
     /// Like CopyQ: modifier down, key down, key up, modifier up, each a real
     /// event from the combined session state, posted at the HID tap.
+    pub fn modifiers_down() -> Option<bool> {
+        // kCGEventSourceStateHIDSystemState; shift, control, option, command
+        let flags = unsafe { CGEventSourceFlagsState(1) };
+        Some(flags & (0x20000 | 0x40000 | 0x80000 | 0x100000) != 0)
+    }
+
     pub fn send(sc: &Shortcut) -> Result<(), String> {
         if !trusted() {
             return Err(t!(
@@ -488,6 +531,9 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod imp {
+    pub fn modifiers_down() -> Option<bool> {
+        None
+    }
     pub fn send(_: &super::Shortcut) -> Result<(), String> {
         Err("unsupported platform".into())
     }

@@ -1,20 +1,21 @@
 [package]
 name = "copym"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 description = "A fast, modern, cross-platform clipboard manager"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/xiecheesejohn/copym"
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
 
 [workspace]
-members = ["crates/copym-core", "crates/copym-sync", "crates/copym-android"]
+members = ["crates/copym-core", "crates/copym-sync", "crates/copym-android", "crates/qingjian-clipboard-sync", "crates/copym-qingjian"]
 
 [dependencies]
 copym-core = { path = "crates/copym-core" }
 copym-sync = { path = "crates/copym-sync" }
+copym-qingjian = { path = "crates/copym-qingjian" }
 arboard = "3.7.0"
 global-hotkey = "0.10.0"
 dirs = "7.0.0"

@@ -7,3 +7,4 @@ pub mod imgutil;
 pub mod kinds;
 pub mod model;
 pub mod store;
+pub mod template;

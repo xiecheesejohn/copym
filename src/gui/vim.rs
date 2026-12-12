@@ -13,6 +13,8 @@ pub(super) enum Mode {
     Command,
     /// The detail pane has the keyboard (scroll, find).
     Detail,
+    /// Items are marked (`v`, `V`): keys act on all of them.
+    Visual,
 }
 
 /// A key pressed in NORMAL mode.
@@ -42,13 +44,15 @@ impl App {
             Mode::Detail
         } else if self.search_mode {
             Mode::Insert
+        } else if !self.marks.is_empty() {
+            Mode::Visual
         } else {
             Mode::Normal
         }
     }
 
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) -> Option<Action> {
-        if self.sync_open || self.editor.is_some() || self.settings.is_some() || self.note_edit.is_some() {
+        if self.sync_open || self.editor.is_some() || self.settings.is_some() || self.note_edit.is_some() || self.edit.is_some() || self.merge.is_some() || self.fill.is_some() {
             return None; // dialogs own the keyboard
         }
         if self.help {
@@ -88,6 +92,10 @@ impl App {
                 self.help = false;
                 self.help_scroll = 0.0;
             }
+            return None;
+        }
+        if self.zoom.is_some() {
+            self.zoom_keys(ctx);
             return None;
         }
         if self.actions.is_some() {
@@ -148,7 +156,7 @@ impl App {
         match self.mode() {
             Mode::Command => self.command_keys(ctx),
             Mode::Insert => self.insert_keys(ctx),
-            Mode::Normal => self.normal_keys(ctx),
+            Mode::Normal | Mode::Visual => self.normal_keys(ctx),
             Mode::Detail => self.detail_keys(ctx),
         }
     }
@@ -202,11 +210,39 @@ impl App {
         });
         let mut action = None;
         for k in keys {
-            if let Some(a) = self.normal_key(ctx, k) {
-                action = Some(a);
+            let a = match self.marked_key(ctx, &k) {
+                Some(a) => a,
+                None => self.normal_key(ctx, k),
+            };
+            if a.is_some() {
+                action = a;
             }
+            self.update_visual();
         }
         action
+    }
+
+    /// `v` / `V`, and the keys that act on every marked item. `None` = not
+    /// handled here (motions work as usual).
+    fn marked_key(&mut self, ctx: &egui::Context, key: &NKey) -> Option<Option<Action>> {
+        if !self.pending.is_empty() {
+            return None; // finish `gg`, `12j` …
+        }
+        match key {
+            NKey::Char('v') => self.toggle_mark(),
+            NKey::Char('V') => self.toggle_visual(),
+            _ if self.marks.is_empty() => return None,
+            NKey::Esc => self.clear_marks(),
+            NKey::Char('y' | 'Y') => self.merge_marked(ctx, false),
+            NKey::Char('p') | NKey::Enter { shift: false } => self.merge_marked(ctx, self.cfg.paste_on_enter || matches!(key, NKey::Char('p'))),
+            NKey::Enter { shift: true } => self.merge_marked(ctx, !self.cfg.paste_on_enter),
+            NKey::Char('J') => self.open_merge(),
+            NKey::Char('P') => self.queue_marked(ctx),
+            NKey::Char('m') | NKey::Pin => self.pin_marked(),
+            NKey::Char('d' | 'x' | 'X' | 'D') => self.delete_marked(),
+            _ => return None,
+        }
+        Some(None)
     }
 
     fn normal_key(&mut self, ctx: &egui::Context, key: NKey) -> Option<Action> {
@@ -317,6 +353,7 @@ impl App {
                 'o' | 'O' => self.open_selected(ctx),
                 'l' => self.focus_detail(ctx),
                 'e' => self.edit_note(),
+                'E' => self.edit_text(),
                 ' ' => self.actions = Some(0),
                 'q' => self.close(ctx),
                 _ => {}
@@ -538,6 +575,16 @@ impl App {
                     self.save_note(id, arg);
                 }
             }
+            "edit" | "e" => self.edit_text(),
+            "queue" if arg == "clear" => {
+                self.req(&Request::QueueClear);
+                self.queue = None;
+                self.notify(t!("已清空粘贴队列", "paste queue cleared"));
+            }
+            "queue" => match self.req(&Request::QueueInfo) {
+                Some(Response::Queue { left, total, .. }) if left > 0 => self.notify(tf!("粘贴队列：已粘贴 {}/{total}，剩 {left} 条", "paste queue: {}/{total} done, {left} left", total - left)),
+                _ => self.notify(t!("粘贴队列是空的（用 v/V 标记条目后按 P）", "the paste queue is empty (mark items with v/V, then P)")),
+            },
             "nonote" => {
                 if let Some(id) = self.items.get(sel).map(|m| m.id) {
                     self.save_note(id, "");
@@ -616,7 +663,14 @@ impl App {
             ("'{x}", t!("跳到按键为 x 的分组", "go to the group on key x")),
             ("o", t!("打开链接或路径", "open link or path")),
             ("e", t!("编辑备注（搜索时也会搜备注）", "edit the note (search finds notes too)")),
-            ("l  →", t!("进入详情：j/k ^d/^u 滚动，gg/G 首尾，/ 在详情里搜索，n/N 跳转，h/Esc 返回", "into the detail: j/k ^d/^u scroll, gg/G ends, / find in it, n/N jump, h/Esc back")),
+            ("E", t!("编辑内容（保存后留在原位；⇧⏎ 保存并复制）", "edit the text (keeps its place; ⇧⏎ saves and copies)")),
+            ("v  V", t!("标记当前条目 / 按范围标记（也可 Ctrl/⌘+点击、⇧+点击）", "mark the item / mark a range (or Ctrl/⌘-click, ⇧-click)")),
+            (t!("（已标记）y ⏎ J", "(marked) y ⏎ J"), t!("合并后复制 / 合并后粘贴 / 选分隔符合并", "merge and copy / merge and paste / merge with a separator")),
+            (t!("（已标记）P", "(marked) P"), t!("逐条粘贴：先粘贴第一条，之后每按一次粘贴队列快捷键（默认 Alt+Shift+V）粘贴下一条", "paste one by one: the first now, then the paste-queue hotkey (Alt+Shift+V) pastes the next")),
+            (t!("（已标记）m d Esc", "(marked) m d Esc"), t!("固定 / 删除 / 取消标记", "pin / delete / unmark")),
+            ("{{date}}", t!("固定条目里的占位符：粘贴时填入（{{time}} {{clipboard}} {{input:名字}} …）", "placeholders in pinned items, filled in when pasted ({{time}} {{clipboard}} {{input:name}} …)")),
+            ("l  →", t!("进入详情（带行号/相对行号）：5j ^d/^u 移动，12gg/G 跳行，/ 在详情里搜索，n/N 跳转，h/Esc 返回", "into the detail (line numbers, relative): 5j ^d/^u move, 12gg/G go to line, / find in it, n/N jump, h/Esc back")),
+            (t!("l  （图片）", "l  (image)"), t!("放大查看：滚轮/+ - 缩放，拖动/hjkl 移动，0 适应，1 原始大小，q/Esc 关闭（也可点击图片）", "zoom in: wheel/+ - zoom, drag/hjkl move, 0 fit, 1 actual size, q/Esc close (or click the image)")),
             ("/  i", t!("搜索（Esc 回到列表，保留关键词）", "search (Esc back to the list, keeps it)")),
             ("^u ^w", t!("搜索时清空 / 删除一个词", "while searching: clear / delete word")),
             ("gt gT  Tab", t!("下一个 / 上一个分组", "next / previous group")),
@@ -632,6 +686,8 @@ impl App {
             (":y  :p  :d", t!("复制 / 粘贴 / 删除当前条目", "yank / paste / delete the item")),
             (":pin [x]", t!("固定到分组 x（按键、名字或编号；省略为默认）", "pin to group x (key, name or number; default when omitted)")),
             (":unpin", t!("取消固定", "unpin")),
+            (":edit", t!("编辑内容", "edit the text")),
+            (":queue  :queue clear", t!("粘贴队列状态 / 清空", "paste queue status / clear it")),
             (t!(":note [文字]", ":note [text]"), t!("编辑备注 / 直接设为这段文字（:nonote 删除）", "edit the note / set it (:nonote removes it)")),
             (":g 2  :g 名字", t!("切换到第 2 个 / 指定名字的分组", "go to group 2 / by name")),
             (":bn  :bp", t!("下一个 / 上一个分组", "next / previous group")),

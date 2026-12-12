@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTO_VERSION: u32 = 1;
 
+/// Optional features, appended (postcard `u32`) after the `Hello` message.
+/// Version 1 peers ignore the extra bytes and never get messages they cannot
+/// decode: [`Msg::Notes`] only goes to peers that announced [`FEATURE_NOTES`].
+pub const FEATURE_NOTES: u32 = 1;
+pub const FEATURES: u32 = FEATURE_NOTES;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ItemKind {
     Text,
@@ -33,6 +39,8 @@ pub enum Msg {
     Item(SyncItem),
     Delete(Vec<(u64, i64)>),
     Ping,
+    /// Notes of items (hash, note, changed_at); an empty note removes it.
+    Notes(Vec<(u64, String, i64)>),
 }
 
 /// Sent by the inviting device once the pairing handshake succeeded.

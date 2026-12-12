@@ -37,10 +37,14 @@ COMMANDS:
     daemon          Run the background daemon in the foreground
     list [N]        Print the latest N items (default 20)
     select ID       Put item ID back on the clipboard
+    copy [TEXT]     Copy TEXT (or standard input) to the clipboard and the history
     delete ID       Delete item ID (also on synced devices)
     pin ID [GROUP]  Pin / unpin item ID (GROUP: pin group key, name or number)
     pin-current [GROUP]  Put the current clipboard into a pin group (bind it to a shortcut)
     search [-r] Q   Search text and text inside images (-r: regular expression)
+    queue ID...     Paste these items one by one: the first is on the clipboard now
+    paste-next      Paste the next queued item (bind it to a shortcut on Wayland)
+    queue           Show the paste queue;  queue clear: empty it
     pause | resume  Stop / restart recording
     clear           Remove all non-pinned items
     status          Show daemon status
@@ -49,6 +53,10 @@ COMMANDS:
     sync pair       Show a one-time code to add another device (valid 3 min)
     sync join CODE[@IP:PORT]  Join the devices of CODE (address optional)
     sync leave      Stop syncing and forget the group key
+    qingjian        Show the link with the Qingjian keyboard (qingjian_sync = true)
+    qingjian code   Show a code to enter in Qingjian (copym is listed under nearby devices)
+    qingjian pair CODE@IP:PORT  Pair with the Qingjian device showing CODE
+    qingjian unpair ID  Forget a paired Qingjian device
     groups          Open the group manager (groups.toml)
     ocr FILE.png    Recognize the text in an image (shows the engine used)
     ocr models      Download high-accuracy Tesseract models (Linux; Tesseract engine)
@@ -104,12 +112,35 @@ fn main() {
             Some(id) => simple(Request::Activate { id }),
             None => Err("usage: copym select ID".into()),
         },
+        "copy" => {
+            let text = if args.len() > 1 {
+                args[1..].join(" ")
+            } else {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string()).map(|_| s).unwrap_or_default()
+            };
+            if text.is_empty() {
+                Err("usage: copym copy TEXT  (or: echo TEXT | copym copy)".into())
+            } else {
+                simple(Request::CopyText { text, record: true })
+            }
+        }
+        "paste-next" => simple(Request::PasteNext),
+        "queue" => match args.get(1).map(String::as_str) {
+            None => simple(Request::QueueInfo),
+            Some("clear") => simple(Request::QueueClear),
+            Some(_) => match args[1..].iter().map(|a| a.parse::<u64>()).collect::<Result<Vec<_>, _>>() {
+                Ok(ids) => simple(Request::QueueStart { ids }),
+                Err(_) => Err("usage: copym queue [ID... | clear]".into()),
+            },
+        },
         "pause" => simple(Request::SetPaused(Some(true))),
         "resume" => simple(Request::SetPaused(Some(false))),
         "clear" => simple(Request::Clear),
         "status" => simple(Request::Status),
         "quit" | "stop" => simple(Request::Quit),
         "sync" => sync_cmd(&args[1..]),
+        "qingjian" => qingjian_cmd(&args[1..]),
         "autostart" => match args.get(1).map(String::as_str) {
             Some("on") => autostart::set(true).map(|p| println!("autostart enabled: {p}")),
             Some("off") => autostart::set(false).map(|p| println!("autostart disabled: {p}")),
@@ -231,6 +262,15 @@ fn simple(req: Request) -> Result<(), String> {
             );
             Ok(())
         }
+        Response::Queue { left, total, hotkey } => {
+            if total == 0 {
+                println!("the paste queue is empty");
+            } else {
+                let key = if hotkey.is_empty() { "copym paste-next".to_string() } else { format!("{hotkey} or copym paste-next") };
+                println!("paste queue: {}/{total} done, {left} left ({key} pastes the next)", total - left);
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -271,6 +311,62 @@ fn print_items(req: Request) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn qingjian_cmd(args: &[String]) -> Result<(), String> {
+    let req = match args.first().map(String::as_str) {
+        None | Some("status") => Request::QingjianStatus,
+        Some("code") => Request::QingjianBeginPairing,
+        Some("pair") => Request::QingjianPair { code: args.get(1).ok_or("usage: copym qingjian pair CODE@IP:PORT")?.clone() },
+        Some("unpair") => Request::QingjianUnpair { id: args.get(1).ok_or("usage: copym qingjian unpair ID")?.clone() },
+        Some("sync") => Request::QingjianSync,
+        Some(other) => return Err(format!("unknown qingjian command {other:?} (status | code | pair | unpair | sync)")),
+    };
+    let wait = matches!(req, Request::QingjianPair { .. } | Request::QingjianBeginPairing);
+    let mut c = client()?;
+    match c.request(&req).map_err(|e| e.to_string())? {
+        Response::Err(e) => return Err(e),
+        Response::Json(j) => {
+            let s: copym_qingjian::Status = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+            println!("{}", tf!("青简：端口 {}，已收到 {} 条", "Qingjian: port {}, {} received", s.port, s.received));
+            if s.peers.is_empty() {
+                println!("{}", t!("尚未配对 - 运行 `copym qingjian code`", "not paired - run `copym qingjian code`"));
+            }
+            for p in &s.peers {
+                println!("  {} [{}] {} {}", p.name, p.status, p.address.as_deref().unwrap_or("-"), p.id);
+            }
+            for n in &s.nearby {
+                println!("  {} {} ({})", t!("附近：", "nearby:"), n.name, n.address);
+            }
+            return Ok(());
+        }
+        Response::Pairing { code, addrs, .. } => {
+            println!("{}", tf!("在青简 › 剪贴板 › 局域网同步 › 附近的设备里点 copym，输入：\n\n    {code}\n", "in Qingjian › Clipboard › LAN sync, tap copym under nearby devices and enter:\n\n    {code}\n"));
+            if let Some(a) = addrs.first() {
+                println!("{}", tf!("找不到时点「手动输入地址」，填 {a}", "if it is not listed, enter the address {a}"));
+            }
+        }
+        _ => {}
+    }
+    if !wait {
+        return Ok(());
+    }
+    // follow the pairing until it ends
+    for _ in 0..240 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Response::Json(j) = c.request(&Request::QingjianStatus).map_err(|e| e.to_string())? else { break };
+        let s: copym_qingjian::Status = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        match s.pairing.as_str() {
+            "paired" => {
+                println!("{}", tf!("已与 {} 配对", "paired with {}", s.paired_name.unwrap_or_default()));
+                return Ok(());
+            }
+            "failed" => return Err(t!("配对失败：配对码不对或已过期", "pairing failed: wrong or expired code").into()),
+            "idle" => return Err(t!("配对已取消", "pairing cancelled").into()),
+            _ => {}
+        }
+    }
+    Err(t!("配对超时", "pairing timed out").into())
 }
 
 fn sync_cmd(args: &[String]) -> Result<(), String> {

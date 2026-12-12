@@ -26,8 +26,14 @@ mod vim;
 use vim::Mode;
 mod detail;
 use detail::DetailView;
+mod edit;
+mod multi;
+mod snippet;
 mod note;
 use note::NoteEdit;
+mod zoom;
+use zoom::ImageZoom;
+mod qingjian;
 #[cfg(test)]
 mod shots;
 use settings::Settings;
@@ -622,6 +628,18 @@ struct App {
     dview: DetailView,
     /// Note being edited.
     note_edit: Option<NoteEdit>,
+    /// Full-window image viewer.
+    zoom: Option<ImageZoom>,
+    /// The preview image was clicked: open the viewer.
+    zoom_req: bool,
+    edit: Option<edit::TextEditor>,
+    /// Marked items (`v`, `V`, Ctrl-click).
+    marks: multi::Marks,
+    merge: Option<multi::Merge>,
+    /// A snippet waiting for its `{{input:…}}` fields.
+    fill: Option<snippet::Fill>,
+    /// Paste queue: (left, total, hotkey).
+    queue: Option<(u32, u32, String)>,
     had_focus: bool,
     scroll_to_selected: bool,
     scroll_offset: f32,
@@ -639,6 +657,8 @@ struct App {
     /// Code + addresses of the pairing window we opened.
     sync_pairing: Option<(String, Vec<String>)>,
     sync_job: Option<mpsc::Receiver<Result<String, String>>>,
+    /// The Qingjian keyboard in the sync panel.
+    qingjian: qingjian::QingjianView,
     /// Newer release (from the daemon's daily check).
     update: Option<copym_core::model::UpdateInfo>,
     update_job: Option<mpsc::Receiver<Result<Option<copym_core::model::UpdateInfo>, String>>>,
@@ -659,6 +679,8 @@ struct App {
     frames: u64,
     /// Keyboard goes to the search box (Vim INSERT; otherwise NORMAL, the list).
     search_mode: bool,
+    /// Take the keyboard focus away from the search box on the next frame.
+    blur_search: bool,
     /// `:` command line being typed (Vim COMMAND mode).
     cmdline: Option<String>,
     /// Count / operator typed so far in NORMAL mode ("12", "g", "3d" …).
@@ -689,6 +711,15 @@ enum Act {
     Pin,
     PinTo(u32),
     Note,
+    EditText,
+    /// On the marked items: merge (paste?), merge dialog, paste queue, pin, delete, unmark.
+    MergeMarked(bool),
+    MergeDialog,
+    QueueMarked,
+    PinMarked,
+    DeleteMarked,
+    ClearMarks,
+    ClearQueue,
     OpenUrl(String),
     OpenPath(String),
     Delete,
@@ -795,6 +826,13 @@ impl App {
             detail: None,
             dview: DetailView::default(),
             note_edit: None,
+            zoom: None,
+            zoom_req: false,
+            edit: None,
+            marks: Default::default(),
+            merge: None,
+            fill: None,
+            queue: None,
             had_focus: false,
             scroll_to_selected: false,
             scroll_offset: 0.0,
@@ -810,6 +848,7 @@ impl App {
             sync_msg: None,
             sync_pairing: None,
             sync_job: None,
+            qingjian: Default::default(),
             update: None,
             update_job: None,
             editor: None,
@@ -823,6 +862,7 @@ impl App {
             tz: local_offset(),
             frames: 0,
             search_mode: false,
+            blur_search: false,
             cmdline: None,
             pending: String::new(),
             help: false,
@@ -832,13 +872,16 @@ impl App {
             resident: None,
             hidden: false,
         };
-        app.search_mode = app.cfg.popup_focus == "search";
+        app.search_mode = app.cfg.popup_focus == "search" && !app.is_pin_group(app.group);
         app.connect();
         if let Some(Response::Status { paused, ocr, .. }) = app.req(&Request::Status) {
             app.paused = paused;
             app.ocr_available = ocr.is_some();
         }
         app.refresh_sync();
+        if let Some(Response::Queue { left, total, hotkey }) = app.req(&Request::QueueInfo) {
+            app.queue = (left > 0).then_some((left, total, hotkey));
+        }
         if let Some(Response::Update(u)) = app.req(&Request::CheckUpdate { now: false }) {
             app.update = u;
         }
@@ -950,7 +993,7 @@ impl App {
         let several = self.groups.boards().nth(1).is_some();
         // in a pin group pinned items get sections per group; elsewhere
         // ("all") they sit at their place in time
-        let pin_group = self.groups.list.get(self.group).is_some_and(|g| g.pinned || g.board > 0);
+        let pin_group = self.is_pin_group(self.group);
         for (i, m) in self.items.iter().enumerate() {
             let sec: String = if m.pinned && pin_group {
                 // one section per pin group when there are several
@@ -983,10 +1026,26 @@ impl App {
 
     fn set_group(&mut self, i: usize) {
         if i < self.groups.list.len() && i != self.group {
+            let was_pin = self.is_pin_group(self.group);
             self.group = i;
             self.selected = 0;
             self.dirty = true;
+            // a pin group is short and picked from, not searched: the list
+            // takes the keyboard (unless a query is already typed); leaving
+            // it goes back to the configured focus
+            if self.query.is_empty() {
+                if self.is_pin_group(i) {
+                    self.blur_search |= self.search_mode;
+                    self.search_mode = false;
+                } else if was_pin && self.cfg.popup_focus == "search" {
+                    self.search_mode = true;
+                }
+            }
         }
+    }
+
+    fn is_pin_group(&self, i: usize) -> bool {
+        self.groups.list.get(i).is_some_and(|g| g.pinned || g.board > 0)
     }
 
     fn thumb(&mut self, ctx: &egui::Context, id: u64) -> Option<TextureHandle> {
@@ -1038,6 +1097,9 @@ impl App {
     fn perform(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Activate(i, paste) => {
+                if self.activate_snippet(ctx, i, paste) {
+                    return;
+                }
                 if let Some(id) = self.items.get(i).map(|m| m.id) {
                     if self.req(&Request::Activate { id }).is_some() {
                         self.after.lock().unwrap().paste = paste;
@@ -1142,6 +1204,17 @@ impl App {
         use crate::icons as ic;
         let mut rows = Vec::new();
         let act = |a: Act, glyph: &'static str, label: String, key: &str| PanelRow::Act(a, glyph, label, key.to_string());
+        if !self.marks.ids.is_empty() {
+            rows.push(PanelRow::Title(tf!("已选 {} 条", "{} marked", self.marks.ids.len())));
+            rows.push(act(Act::MergeMarked(true), ic::CLIPBOARD_PASTE, t!("合并后粘贴", "merge and paste").into(), "p"));
+            rows.push(act(Act::MergeMarked(false), ic::COPY, t!("合并后复制", "merge and copy").into(), "y"));
+            rows.push(act(Act::MergeDialog, ic::LAYERS, t!("合并（选择分隔符）…", "merge (choose a separator)…").into(), "J"));
+            rows.push(act(Act::QueueMarked, ic::LIST_ORDERED, t!("逐条粘贴（粘贴队列）", "paste one by one (paste queue)").into(), "P"));
+            rows.push(act(Act::PinMarked, ic::PIN, t!("固定 / 取消固定", "pin / unpin").into(), "m"));
+            rows.push(act(Act::DeleteMarked, ic::TRASH_2, t!("删除", "delete").into(), "d"));
+            rows.push(act(Act::ClearMarks, ic::X, t!("取消选择", "unmark all").into(), "u"));
+            return rows;
+        }
         if let Some(m) = self.items.get(self.selected) {
             let title = match m.kind {
                 Kind::Text => one_line(&m.preview),
@@ -1176,12 +1249,18 @@ impl App {
             }
             let note_label = if m.note.is_some() { t!("编辑备注…", "edit note…") } else { t!("添加备注…", "add a note…") };
             rows.push(act(Act::Note, ic::TEXT_CURSOR_INPUT, note_label.into(), "e"));
+            if m.kind == Kind::Text {
+                rows.push(act(Act::EditText, ic::TYPE, t!("编辑内容…", "edit text…").into(), "E"));
+            }
             rows.push(act(Act::Delete, ic::TRASH_2, t!("删除", "delete").into(), "d"));
             if let Some(app) = m.source.as_deref().filter(|a| self.is_local_app(a)) {
                 rows.push(act(Act::IgnoreApp(app.to_string()), ic::BAN, tf!("不再记录「{app}」的复制", "stop recording “{app}”"), "b"));
             }
         }
         rows.push(PanelRow::Title("copym".into()));
+        if let Some((left, _, _)) = &self.queue {
+            rows.push(act(Act::ClearQueue, ic::LIST_ORDERED, tf!("清空粘贴队列（剩 {left} 条）", "clear the paste queue ({left} left)"), ""));
+        }
         let (pause_icon, pause_label) = if self.paused { (ic::PLAY, t!("继续记录剪贴板", "resume recording")) } else { (ic::PAUSE, t!("暂停记录剪贴板", "pause recording")) };
         rows.push(act(Act::Pause, pause_icon, pause_label.into(), "r"));
         let (theme_icon, theme_label) = match self.cfg.theme.as_str() {
@@ -1302,6 +1381,18 @@ impl App {
             }
             Act::Groups => self.editor = Some(Editor::new(&self.groups, self.group)),
             Act::Note => self.edit_note(),
+            Act::EditText => self.edit_text(),
+            Act::MergeMarked(paste) => self.merge_marked(_ctx, paste),
+            Act::MergeDialog => self.open_merge(),
+            Act::QueueMarked => self.queue_marked(_ctx),
+            Act::PinMarked => self.pin_marked(),
+            Act::DeleteMarked => self.delete_marked(),
+            Act::ClearMarks => self.clear_marks(),
+            Act::ClearQueue => {
+                self.req(&Request::QueueClear);
+                self.queue = None;
+                self.notify(t!("已清空粘贴队列", "paste queue cleared"));
+            }
             Act::IgnoreApp(app) => {
                 let mut apps = self.cfg.ignore_apps.clone();
                 apps.push(app.clone());
@@ -1381,6 +1472,9 @@ impl App {
             if r.changed() {
                 self.selected = 0;
                 self.dirty = true;
+            }
+            if std::mem::take(&mut self.blur_search) {
+                r.surrender_focus();
             }
             if r.has_focus() || r.clicked() {
                 self.search_mode = true;
@@ -1572,7 +1666,10 @@ impl App {
                         let row = rect.shrink2(Vec2::new(4.0, 0.0));
                         let resp = ui.interact(row, egui::Id::unique(("row", meta.id)), Sense::click());
                         let selected = i == self.selected;
-                        let fill = if selected {
+                        let marked = self.marks.contains(meta.id);
+                        let fill = if marked {
+                            pal.tint(TextKind::Code).gamma_multiply(if selected { 0.32 } else { 0.18 })
+                        } else if selected {
                             pal.selected
                         } else if resp.hovered() {
                             pal.hover
@@ -1584,6 +1681,9 @@ impl App {
                             // cursor bar, like a selected line in a terminal UI
                             let bar = Rect::from_min_size(row.min, Vec2::new(3.0, row.height()));
                             ui.painter().rect_filled(bar, 0, pal.accent);
+                        }
+                        if marked {
+                            ui.painter().text(Pos2::new(row.left() + 12.0, row.center().y), Align2::CENTER_CENTER, crate::icons::CHECK, icon_font(12.0), pal.tint(TextKind::Code));
                         }
                         let kind = if meta.kind == Kind::Image { TextKind::Image } else { classify(&meta.preview, false) };
                         // line number (relative to the cursor, like `set relativenumber`, absolute on the cursor line)
@@ -1647,10 +1747,17 @@ impl App {
                         painter.galley(Pos2::new(x, gy), galley, pal.text);
 
                         if resp.clicked() {
-                            self.selected = i;
+                            let mods = ui.input(|i| i.modifiers);
+                            if mods.command {
+                                self.click_mark(i);
+                            } else if mods.shift {
+                                self.mark_range_to(i);
+                            } else {
+                                self.selected = i;
+                            }
                             self.dview.focused = false;
                         }
-                        if resp.double_clicked() {
+                        if resp.double_clicked() && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
                             action = Some(Action::Activate(i, self.cfg.paste_on_enter));
                         }
                         if resp.secondary_clicked() {
@@ -1782,8 +1889,14 @@ impl App {
                 if let Some(tex) = tex {
                     let ts = tex.size_vec2();
                     let s = (full.x / ts.x).min(img_h / ts.y).min(1.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(full.x, img_h), Sense::hover());
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(full.x, img_h), Sense::click());
                     let img = Rect::from_center_size(r.center(), ts * s);
+                    if resp.hover_pos().is_some_and(|p| img.contains(p)) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
+                        if resp.clicked() {
+                            self.zoom_req = true;
+                        }
+                    }
                     // checkerboard for transparent images
                     paint_checker(ui.painter(), img, pal);
                     egui::Image::from_texture((tex.id(), img.size())).corner_radius(6).paint_at(ui, img);
@@ -1855,6 +1968,7 @@ impl App {
             }
             self.sync = Some(s);
         }
+        self.refresh_qingjian();
         self.sync_polled = Some(Instant::now());
     }
 
@@ -1890,10 +2004,12 @@ impl App {
                     ui.add_space(8.0);
                     let Some(info) = info else {
                         ui.label(RichText::new(t!("无法获取同步状态", "cannot get the sync status")).color(pal.danger));
+                        self.qingjian_section(ui, pal);
                         return;
                     };
                     if !info.enabled {
                         ui.label(RichText::new(t!("同步已在设置中关闭（sync_enabled = false）", "sync is off in the settings (sync_enabled = false)")).color(pal.dim));
+                        self.qingjian_section(ui, pal);
                         return;
                     }
                     section(ui, pal, |ui| {
@@ -1972,6 +2088,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(RichText::new(msg).size(12.5).color(if *err { pal.danger } else { pal.ok }));
                     }
+                    self.qingjian_section(ui, pal);
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if info.paired
@@ -2285,6 +2402,7 @@ impl App {
             Mode::Insert => (" INSERT ", pal.tint(TextKind::Url)),
             Mode::Command => (" COMMAND ", pal.tint(TextKind::Json)),
             Mode::Detail => (" DETAIL ", pal.tint(TextKind::Path)),
+            Mode::Visual => (if self.marks.visual() { " VISUAL " } else { " SELECT " }, pal.tint(TextKind::Code)),
         };
         let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), pal.on_accent);
         let block = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - 10.0), Vec2::new(g.size().x + 4.0, 20.0));
@@ -2436,13 +2554,35 @@ impl App {
             "'" | "`" => ctx_text = format!("{}  {}", t!("跳到:", "go to:"), marks(false)),
             _ => {}
         }
+        if mode == Mode::Visual {
+            ctx_text = format!(
+                "{}    {}",
+                tf!("已选 {} 条", "{} marked", self.marks.ids.len()),
+                t!("y 合并复制  ⏎ 合并粘贴  J 合并…  P 逐条粘贴  m 固定  d 删除  Esc 取消", "y merge+copy  ⏎ merge+paste  J merge…  P paste one by one  m pin  d delete  Esc cancel")
+            );
+        } else if let Some((left, total, key)) = &self.queue {
+            let key = if key.is_empty() { "copym paste-next" } else { key.as_str() };
+            ctx_text.push_str(&tf!("  [粘贴队列 {}/{total}，{key} 下一条]", "  [paste queue {}/{total}, {key} next]", total - left));
+        }
+        let mut showcmd = self.pending.clone();
+        if mode == Mode::Detail {
+            // ruler: where the cursor is, and the keys of this mode
+            let d = &self.dview;
+            let pct = if d.total <= 1 { 100 } else { d.cursor * 100 / (d.total - 1) };
+            ctx_text = format!(
+                "{}    {}",
+                tf!("第 {}/{} 行 {}%", "line {}/{} {}%", d.cursor + 1, d.total.max(1), pct),
+                t!("j/k 移动  / 查找  h 返回列表", "j/k move  / find  h back to the list")
+            );
+            showcmd = d.count.clone();
+        }
         let x = block.right() + 10.0;
-        let showcmd_w = if self.pending.is_empty() { 0.0 } else { 60.0 };
+        let showcmd_w = if showcmd.is_empty() { 0.0 } else { 60.0 };
         let room = buttons.response.rect.left() - 12.0 - showcmd_w;
         let left = elided(p, &ctx_text, FontId::proportional(12.0), pal.dim, room - x);
         p.galley(Pos2::new(x, rect.center().y - left.size().y / 2.0), left, pal.dim);
-        if !self.pending.is_empty() {
-            p.text(Pos2::new(room + showcmd_w, rect.center().y), Align2::RIGHT_CENTER, &self.pending, FontId::proportional(12.5), pal.accent);
+        if !showcmd.is_empty() {
+            p.text(Pos2::new(room + showcmd_w, rect.center().y), Align2::RIGHT_CENTER, &showcmd, FontId::proportional(12.5), pal.accent);
         }
         if open_actions {
             self.actions = if self.actions.is_some() { None } else { Some(0) };
@@ -2650,20 +2790,31 @@ impl App {
                 let w = ui.available_width();
                 ui.allocate_ui_with_layout(Vec2::new(w, body_h), Layout::left_to_right(Align::Min), |ui| {
                     let list_w = (w * 0.42).floor();
-                    ui.allocate_ui_with_layout(Vec2::new(list_w, body_h), Layout::top_down(Align::LEFT), |ui| {
-                        ui.set_min_size(Vec2::new(list_w, body_h));
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                        if let Some(a) = self.list(ui, &pal) {
-                            action = Some(a);
-                        }
-                    });
+                    let list_rect = ui
+                        .allocate_ui_with_layout(Vec2::new(list_w, body_h), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_size(Vec2::new(list_w, body_h));
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            if let Some(a) = self.list(ui, &pal) {
+                                action = Some(a);
+                            }
+                        })
+                        .response
+                        .rect;
                     let (line, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
                     ui.painter().vline(line.center().x, line.y_range(), Stroke::new(1.0, pal.border));
-                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), body_h), Layout::top_down(Align::LEFT), |ui| {
-                        ui.set_min_size(Vec2::new(ui.available_width(), body_h));
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                        self.preview(ui, &pal);
-                    });
+                    let detail_rect = ui
+                        .allocate_ui_with_layout(Vec2::new(ui.available_width(), body_h), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_size(Vec2::new(ui.available_width(), body_h));
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            self.preview(ui, &pal);
+                        })
+                        .response
+                        .rect;
+                    // which pane has the keyboard: an accent bar on top of it, the other one dimmed
+                    let (active, other) = if self.dview.focused { (detail_rect, list_rect) } else { (list_rect, detail_rect) };
+                    let p = ui.painter();
+                    p.rect_filled(Rect::from_min_size(active.min, Vec2::new(active.width(), 2.0)), 0, pal.accent);
+                    p.rect_filled(other, 0, pal.bg.gamma_multiply(if self.dview.focused { 0.55 } else { 0.25 }));
                 });
                 self.footer(ui, &pal);
             });
@@ -2748,6 +2899,21 @@ impl App {
         }
         if self.note_edit.is_some() {
             self.note_dialog(&ctx, &pal);
+        }
+        if self.edit.is_some() {
+            self.edit_dialog(&ctx, &pal);
+        }
+        if self.merge.is_some() {
+            self.merge_dialog(&ctx, &pal);
+        }
+        if self.fill.is_some() {
+            self.fill_dialog(&ctx, &pal);
+        }
+        if std::mem::take(&mut self.zoom_req) {
+            self.open_zoom(&ctx);
+        }
+        if self.zoom.is_some() {
+            self.zoom_view(&ctx, &pal);
         }
         if self.help {
             self.help_overlay(&ctx, &pal);
@@ -3105,6 +3271,27 @@ mod tests {
         let mut fonts = FontDefinitions::default();
         add_symbols(&mut fonts);
         assert!(check(fonts));
+    }
+
+    /// Going into a pin group leaves the search box (it is picked from, not
+    /// searched); leaving it goes back to the configured focus.
+    #[test]
+    fn pin_group_takes_the_list() {
+        let cfg = Config { popup_focus: "search".into(), ..Config::default() };
+        let mut a = App::new(cfg, Arc::default(), Arc::default());
+        a.groups = Groups::default();
+        a.group = 0;
+        a.search_mode = true;
+        let pin = a.groups.list.iter().position(|g| g.board > 0).expect("a default pin group");
+        let other = (0..a.groups.list.len()).find(|&i| i != 0 && i != pin).unwrap();
+        a.set_group(pin);
+        assert!(!a.search_mode && a.blur_search);
+        a.set_group(other);
+        assert!(a.search_mode);
+        // a typed query keeps the search box
+        a.query = "x".into();
+        a.set_group(pin);
+        assert!(a.search_mode);
     }
 
     #[test]

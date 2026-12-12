@@ -28,7 +28,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -44,8 +48,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -136,6 +142,14 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
     var confirmClear by remember { mutableStateOf(false) }
     var bgSync by remember { mutableStateOf(Prefs(ctx).backgroundSync) }
     var preview by remember { mutableStateOf<Item?>(null) }
+    // several items at once (start with "Select" in the preview)
+    val marked = remember { androidx.compose.runtime.mutableStateListOf<Long>() }
+    var merging by remember { mutableStateOf<List<String>?>(null) }
+    // a snippet waiting for its fields: (text, fields)
+    var filling by remember { mutableStateOf<Pair<String, List<Pair<String, String>>>?>(null) }
+    var update by remember { mutableStateOf<Updates.Info?>(null) }
+    var checking by remember { mutableStateOf(false) }
+    var autoUpdate by remember { mutableStateOf(Prefs(ctx).checkUpdates) }
     var editor by remember { mutableStateOf<Int?>(null) }
     var chipMenu by remember { mutableStateOf<Int?>(null) }
     var selected by remember { mutableIntStateOf(0) }
@@ -184,10 +198,59 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
         }
     }
 
+    fun openUrl(url: String) {
+        runCatching { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+
+    /** Look for a newer release; [quiet]: the daily check, which only speaks when there is one. */
+    fun checkUpdate(quiet: Boolean) {
+        if (checking) return
+        checking = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { Updates.check(ctx) } }
+            checking = false
+            res.onSuccess { found ->
+                update = found
+                when {
+                    found != null -> {
+                        val r = snackbar.showSnackbar(tr("有新版本 ${found.version}", "New version ${found.version}"), actionLabel = tr("下载", "Download"), duration = SnackbarDuration.Long)
+                        if (r == SnackbarResult.ActionPerformed) openUrl(found.url)
+                    }
+                    !quiet -> snackbar.showSnackbar(tr("已是最新版本（v${Updates.current(ctx)}）", "Up to date (v${Updates.current(ctx)})"))
+                }
+            }.onFailure { if (!quiet) snackbar.showSnackbar(tr("检查更新失败：${it.message}", "Update check failed: ${it.message}")) }
+        }
+    }
+    LaunchedEffect(Unit) { if (Updates.due(ctx)) checkUpdate(quiet = true) }
+
     fun copy(item: Item) {
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { runCatching { Clip.copy(ctx, item) }.getOrDefault(false) }
-            snackbar.showSnackbar(if (ok) "已复制" else "复制失败")
+            // a pinned snippet is filled in first
+            val snippet = if (item.pinned && !item.isImage) {
+                withContext(Dispatchers.IO) { runCatching { Native.text(item.id)?.let { t -> Snippets.fields(t)?.let { t to it } } }.getOrNull() }
+            } else null
+            when {
+                snippet == null -> {
+                    val ok = withContext(Dispatchers.IO) { runCatching { Clip.copy(ctx, item) }.getOrDefault(false) }
+                    snackbar.showSnackbar(if (ok) tr("已复制", "Copied") else tr("复制失败", "Copy failed"))
+                }
+                snippet.second.isEmpty() -> {
+                    val ok = withContext(Dispatchers.IO) { runCatching { Clip.copyText(ctx, Snippets.expand(ctx, snippet.first, emptyMap()), record = false) }.getOrDefault(false) }
+                    snackbar.showSnackbar(if (ok) tr("已填好并复制", "Filled in and copied") else tr("复制失败", "Copy failed"))
+                }
+                else -> filling = snippet
+            }
+        }
+    }
+
+    /** The texts of the selected items (images skipped), in the order they were selected. */
+    fun markedTexts(): List<String> = marked.mapNotNull { id -> runCatching { Native.text(id) }.getOrNull() }
+
+    fun copyMerged(text: String) {
+        marked.clear()
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { runCatching { Clip.copyText(ctx, text, record = true) }.getOrDefault(false) }
+            snackbar.showSnackbar(if (ok) tr("已合并并复制", "Merged and copied") else tr("复制失败", "Copy failed"))
         }
     }
 
@@ -201,7 +264,7 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
         group = group.coerceIn(0, (g.list.size - 1).coerceAtLeast(0))
         null
     } catch (e: Exception) {
-        e.message ?: "保存失败"
+        e.message ?: tr("保存失败", "Save failed")
     }
 
     /**
@@ -268,23 +331,49 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
+            if (marked.isNotEmpty()) TopAppBar(
+                navigationIcon = { IconButton(onClick = { marked.clear() }) { Icon(Icons.Default.Close, tr("取消选择", "Unselect")) } },
+                title = { Text(tr("已选 ${marked.size} 条", "${marked.size} selected"), maxLines = 1, style = MaterialTheme.typography.titleMedium) },
+                actions = {
+                    TextButton(onClick = {
+                        scope.launch {
+                            val texts = withContext(Dispatchers.IO) { markedTexts() }
+                            if (texts.isEmpty()) snackbar.showSnackbar(tr("选中的条目里没有文本", "No text among the selected items")) else copyMerged(texts.joinToString("\n"))
+                        }
+                    }) { Text(tr("合并复制", "Merge & copy")) }
+                    IconButton(onClick = {
+                        scope.launch { merging = withContext(Dispatchers.IO) { markedTexts() }.takeIf { it.isNotEmpty() } }
+                    }) { Icon(Icons.Default.Add, tr("合并…", "Merge…")) }
+                    IconButton(onClick = {
+                        val ids = marked.toList()
+                        val allPinned = ids.all { id -> items.any { it.id == id && it.pinned } }
+                        marked.clear()
+                        io { ids.forEach { id -> if (allPinned || items.none { it.id == id && it.pinned }) Native.togglePin(id) } }
+                    }) { Icon(Icons.Default.Star, tr("固定", "Pin")) }
+                    IconButton(onClick = {
+                        val ids = marked.toList()
+                        marked.clear()
+                        io { ids.forEach { Native.delete(it) } }
+                        scope.launch { snackbar.showSnackbar(tr("已删除 ${ids.size} 条", "${ids.size} deleted")) }
+                    }) { Icon(Icons.Default.Delete, tr("删除", "Delete")) }
+                },
+            ) else TopAppBar(
                 title = { Text("copym", fontWeight = FontWeight.SemiBold) },
                 actions = {
                     TextButton(onClick = { showSync = true }) {
                         Text(
                             when {
-                                !sync.paired -> "同步 · 未配对"
-                                sync.peers.isEmpty() -> "同步 · 离线"
-                                else -> "同步 · ${sync.peers.size} 台在线"
+                                !sync.paired -> tr("同步 · 未配对", "Sync · not paired")
+                                sync.peers.isEmpty() -> tr("同步 · 离线", "Sync · offline")
+                                else -> tr("同步 · ${sync.peers.size} 台在线", "Sync · ${sync.peers.size} online")
                             },
                         )
                     }
-                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "更多") }
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, tr("更多", "More")) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("管理分组…") }, onClick = { menu = false; editor = -1 })
+                        DropdownMenuItem(text = { Text(tr("管理分组…", "Manage groups…")) }, onClick = { menu = false; editor = -1 })
                         DropdownMenuItem(
-                            text = { Text("后台保持同步") },
+                            text = { Text(tr("后台保持同步", "Keep syncing in the background")) },
                             trailingIcon = { Checkbox(checked = bgSync, onCheckedChange = null) },
                             onClick = {
                                 bgSync = !bgSync
@@ -292,8 +381,32 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
                                 menu = false
                             },
                         )
-                        DropdownMenuItem(text = { Text("清空历史（保留固定项）") }, onClick = { menu = false; confirmClear = true })
-                        DropdownMenuItem(text = { Text("退出 copym") }, onClick = { menu = false; onQuit() })
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    when {
+                                        checking -> tr("正在检查更新…", "Checking for updates…")
+                                        update != null -> tr("下载新版本 ${update!!.version}", "Download ${update!!.version}")
+                                        else -> tr("检查更新（v${Updates.current(ctx)}）", "Check for updates (v${Updates.current(ctx)})")
+                                    },
+                                )
+                            },
+                            enabled = !checking,
+                            onClick = {
+                                menu = false
+                                update?.let { openUrl(it.url) } ?: checkUpdate(quiet = false)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("每天自动检查更新", "Check for updates daily")) },
+                            trailingIcon = { Checkbox(checked = autoUpdate, onCheckedChange = null) },
+                            onClick = {
+                                autoUpdate = !autoUpdate
+                                Prefs(ctx).checkUpdates = autoUpdate
+                            },
+                        )
+                        DropdownMenuItem(text = { Text(tr("清空历史（保留固定项）", "Clear history (keeps pinned)")) }, onClick = { menu = false; confirmClear = true })
+                        DropdownMenuItem(text = { Text(tr("退出 copym", "Quit copym")) }, onClick = { menu = false; onQuit() })
                     }
                 },
             )
@@ -308,7 +421,7 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
                 .focusable(),
         ) {
             Core.error?.let {
-                Text("核心库启动失败：$it", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
+                Text(tr("核心库启动失败：$it", "The core failed to start: $it"), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
             }
             OutlinedTextField(
                 value = query,
@@ -318,12 +431,12 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
                     .padding(horizontal = 16.dp, vertical = 4.dp)
                     .focusRequester(searchFocus)
                     .onFocusChanged { searchFocused = it.isFocused },
-                placeholder = { Text(if (regex) "正则表达式" else "搜索文字和图片中的文字") },
+                placeholder = { Text(if (regex) tr("正则表达式", "Regular expression") else tr("搜索文字和图片中的文字", "Search text and text in images")) },
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 trailingIcon = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (query.isNotEmpty()) {
-                            IconButton(onClick = { query = "" }) { Icon(Icons.Default.Clear, "清除") }
+                            IconButton(onClick = { query = "" }) { Icon(Icons.Default.Clear, tr("清除", "Clear")) }
                         }
                         TextButton(onClick = { regex = !regex }) {
                             Text(
@@ -360,15 +473,15 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
                         )
                         DropdownMenu(expanded = chipMenu == i, onDismissRequest = { chipMenu = null }) {
                             DropdownMenuItem(
-                                text = { Text(if (groups.default == g.name) "已是默认分组" else "设为默认分组") },
+                                text = { Text(if (groups.default == g.name) tr("已是默认分组", "Already the default group") else tr("设为默认分组", "Make it the default group")) },
                                 enabled = groups.default != g.name,
                                 onClick = {
                                     chipMenu = null
                                     val err = saveGroups(groups.copy(default = g.name))
-                                    scope.launch { snackbar.showSnackbar(err ?: "打开时将默认显示「${g.name}」") }
+                                    scope.launch { snackbar.showSnackbar(err ?: tr("打开时将默认显示「${g.name}」", "“${g.name}” is shown when the app opens")) }
                                 },
                             )
-                            DropdownMenuItem(text = { Text("编辑分组…") }, onClick = { chipMenu = null; editor = i })
+                            DropdownMenuItem(text = { Text(tr("编辑分组…", "Edit group…")) }, onClick = { chipMenu = null; editor = i })
                         }
                     }
                 }
@@ -386,8 +499,19 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
                         ItemRow(
                             item = item,
                             highlighted = keyboardNav && i == selected,
-                            onClick = { selected = i; copy(item) },
-                            onLongClick = { selected = i; preview = item },
+                            marked = item.id in marked,
+                            onClick = {
+                                selected = i
+                                when {
+                                    marked.isEmpty() -> copy(item)
+                                    item.id in marked -> marked.remove(item.id)
+                                    else -> marked.add(item.id)
+                                }
+                            },
+                            onLongClick = {
+                                selected = i
+                                if (marked.isEmpty()) preview = item else if (item.id !in marked) marked.add(item.id) else marked.remove(item.id)
+                            },
                         )
                     }
                 }
@@ -395,14 +519,49 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
         }
     }
 
+    merging?.let { texts ->
+        MergeDialog(texts, onDismiss = { merging = null }) { merging = null; copyMerged(it) }
+    }
+    filling?.let { (text, fields) ->
+        FillDialog(ctx, text, fields, onDismiss = { filling = null }) { out ->
+            filling = null
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { runCatching { Clip.copyText(ctx, out, record = false) }.getOrDefault(false) }
+                snackbar.showSnackbar(if (ok) tr("已填好并复制", "Filled in and copied") else tr("复制失败", "Copy failed"))
+            }
+        }
+    }
     preview?.let { item ->
         PreviewSheet(
             item = item,
             onDismiss = { preview = null },
+            onSelect = { preview = null; marked.add(item.id) },
             onCopy = { preview = null; copy(item) },
             onPin = { preview = null; io { Native.togglePin(item.id) } },
             onShare = { preview = null; io { Clip.share(ctx, item) } },
             onDelete = { preview = null; io { Native.delete(item.id) } },
+            onNote = { note ->
+                preview = null
+                io { Native.setNote(item.id, note) }
+                scope.launch { snackbar.showSnackbar(if (note.isEmpty()) tr("已删除备注", "Note removed") else tr("已保存备注", "Note saved")) }
+            },
+            onEdit = { text, copy ->
+                preview = null
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) {
+                        runCatching {
+                            Native.editText(item.id, text)
+                            !copy || Clip.copy(ctx, item)
+                        }
+                    }
+                    snackbar.showSnackbar(
+                        r.fold(
+                            { ok -> if (!ok) tr("已保存，复制失败", "Saved, but copying failed") else if (copy) tr("已保存并复制", "Saved and copied") else tr("已保存修改", "Changes saved") },
+                            { e -> tr("保存失败：${e.message ?: e}", "Save failed: ${e.message ?: e}") },
+                        ),
+                    )
+                }
+            },
         )
     }
     editor?.let { start ->
@@ -413,7 +572,7 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
                 saveGroups(g).also {
                     if (it == null) {
                         editor = null
-                        scope.launch { snackbar.showSnackbar("分组已保存") }
+                        scope.launch { snackbar.showSnackbar(tr("分组已保存", "Groups saved")) }
                     }
                 }
             },
@@ -423,15 +582,15 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
-            title = { Text("清空历史？") },
-            text = { Text("固定的条目会保留。已配对的设备上对应的条目也会被删除。") },
+            title = { Text(tr("清空历史？", "Clear the history?")) },
+            text = { Text(tr("固定的条目会保留。已配对的设备上对应的条目也会被删除。", "Pinned items are kept. The same items are deleted on paired devices too.")) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClear = false
                     io { Native.clear() }
-                }) { Text("清空") }
+                }) { Text(tr("清空", "Clear")) }
             },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text(tr("取消", "Cancel")) } },
         )
     }
     if (showSync) SyncSheet(sync, onDismiss = { showSync = false })
@@ -464,9 +623,9 @@ private fun EmptyState(searching: Boolean, inGroup: Boolean) {
     Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
         Text(
             when {
-                searching -> "没有匹配的条目"
-                inGroup -> "这个分组里还没有内容\n\n长按分组标签可以编辑分组规则"
-                else -> "还没有历史记录\n\n• 复制内容后打开 copym 会自动保存\n• 在任意 App 中“分享 → 保存到 copym”\n• 下拉通知栏添加“保存剪贴板”快捷开关\n• 与电脑配对后，电脑上的复制会同步到这里"
+                searching -> tr("没有匹配的条目", "No matching items")
+                inGroup -> tr("这个分组里还没有内容\n\n长按分组标签可以编辑分组规则", "Nothing in this group yet\n\nLong-press the group chip to edit its rules")
+                else -> tr("还没有历史记录\n\n• 复制内容后打开 copym 会自动保存\n• 在任意 App 中“分享 → 保存到 copym”\n• 下拉通知栏添加“保存剪贴板”快捷开关\n• 与电脑配对后，电脑上的复制会同步到这里", "No history yet\n\n• Copy something, then open copym: it is saved\n• In any app: “Share → Save to copym”\n• Add the “Save clipboard” quick settings tile\n• Pair with a computer: its copies are synced here")
             },
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             lineHeight = 22.sp,
@@ -476,7 +635,7 @@ private fun EmptyState(searching: Boolean, inGroup: Boolean) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ItemRow(item: Item, highlighted: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
+private fun ItemRow(item: Item, highlighted: Boolean, marked: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Card(
         modifier = Modifier
@@ -485,12 +644,22 @@ private fun ItemRow(item: Item, highlighted: Boolean, onClick: () -> Unit, onLon
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .then(if (highlighted) Modifier.border(2.dp, scheme.primary, RoundedCornerShape(16.dp)) else Modifier),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = if (highlighted) scheme.surfaceContainerHighest else scheme.surfaceContainerLow),
+        colors = CardDefaults.cardColors(
+            containerColor = when {
+                marked -> scheme.primaryContainer
+                highlighted -> scheme.surfaceContainerHighest
+                else -> scheme.surfaceContainerLow
+            },
+        ),
     ) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             TypeTile(item, 44)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
+                item.note?.let {
+                    Text(it, style = MaterialTheme.typography.labelLarge, color = scheme.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(2.dp))
+                }
                 ItemTitle(item)
                 Spacer(Modifier.height(3.dp))
                 Text(
@@ -498,7 +667,7 @@ private fun ItemRow(item: Item, highlighted: Boolean, onClick: () -> Unit, onLon
                         item.label,
                         item.source,
                         relativeTime(item.created),
-                        if (!item.isImage && item.lines > 1) "${item.lines} 行" else null,
+                        if (!item.isImage && item.lines > 1) tr("${item.lines} 行", "${item.lines} lines") else null,
                         if (item.isImage) "${item.width}×${item.height}" else null,
                     ).joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall,
@@ -507,7 +676,8 @@ private fun ItemRow(item: Item, highlighted: Boolean, onClick: () -> Unit, onLon
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (item.pinned) Icon(Icons.Default.Star, "已固定", tint = scheme.primary, modifier = Modifier.size(18.dp))
+            if (marked) Icon(Icons.Default.CheckCircle, tr("已选", "Selected"), tint = scheme.primary, modifier = Modifier.size(22.dp))
+            else if (item.pinned) Icon(Icons.Default.Star, tr("已固定", "Pinned"), tint = scheme.primary, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -520,7 +690,7 @@ private fun ItemTitle(item: Item) {
     when (item.type) {
         "image" -> {
             val ocr = item.ocr?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }
-            Text(ocr ?: "图片", style = body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(ocr ?: tr("图片", "Image"), style = body, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         "url" -> {
             val (host, path) = splitUrl(item.preview.trim())
@@ -600,10 +770,10 @@ internal fun splitUrl(url: String): Pair<String, String> {
 internal fun relativeTime(secs: Long): String {
     val d = System.currentTimeMillis() / 1000 - secs
     return when {
-        d < 60 -> "刚刚"
-        d < 3600 -> "${d / 60} 分钟前"
-        d < 86400 -> "${d / 3600} 小时前"
-        d < 7 * 86400 -> "${d / 86400} 天前"
+        d < 60 -> tr("刚刚", "just now")
+        d < 3600 -> tr("${d / 60} 分钟前", "${d / 60} min ago")
+        d < 86400 -> tr("${d / 3600} 小时前", "${d / 3600} h ago")
+        d < 7 * 86400 -> tr("${d / 86400} 天前", "${d / 86400} d ago")
         else -> SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(secs * 1000))
     }
 }

@@ -54,7 +54,9 @@ copym 是一个剪贴板历史管理器，支持 Linux、Windows、macOS 和安�
 | `'` + 字母、`Tab`、`Ctrl+1…9` | 切换分组 |
 | `o` | 打开链接或文件路径 |
 | `l` | 进入详情：`j`/`k` 滚动，`/` 只在详情里搜索，`n`/`N` 跳转，`h`/`Esc` 返回 |
+| `l`（图片）/ 点击图片 | 放大查看：滚轮或 `+` `-` 缩放，拖动或 `hjkl` 移动，`0` 适应窗口，`1` 原始大小，双击切换，`q`/`Esc` 关闭（安卓：点击图片后双指缩放、双击放大） |
 | `e` | 编辑备注（搜索时也会搜备注） |
+| `E` | 编辑内容：保存后条目留在原位，固定和备注不变；⇧⏎ 保存并复制 |
 | `Space` | 操作菜单 |
 | `:` | 命令，如 `:restart`、`:set bg=dark`、`:set lang=en` |
 | `?` | 查看全部按键和命令 |
@@ -96,6 +98,20 @@ hotkey = "Ctrl+Alt+R"   # 在任何地方复制后按它，直接把这条放进
 安卓系统不允许应用在后台读取剪贴板，所以手机上的用法是：
 - **电脑 → 手机**：配对后电脑上复制的内容自动出现在手机上，点一下就复制。
 - **手机 → 电脑**：复制后打开 copym 自动保存；或者在任意 App 里「分享 › 保存到 copym」；或者用通知栏快捷开关「保存剪贴板」。
+
+**用[青简输入法](https://gitlab.com/qingjian-team/qingjian)时可以在后台自动记录**：安卓只允许当前输入法在后台读剪贴板，青简读到后会通过它的局域网同步转给 copym。
+1. copym：「同步 › 青简输入法」点「生成配对码」。
+2. 青简：「剪贴板 › 局域网同步」打开同步，点「手动输入地址」，填 `127.0.0.1:53329`，再填 copym 显示的配对码。
+3. 在 copym 的菜单里打开「后台同步」，copym 常驻后台，复制的内容几秒内就进来。不开的话系统会冻结后台的 copym，内容在下次打开 copym 时补上。
+
+只接收：copym 里的内容不会传给青简，两边删除互不影响。打开「在局域网中公开」后，电脑等其他设备上的青简也能找到 copym 并配对。
+
+**电脑上的 copym 也能接收青简**（手机上的青简复制的内容直接进电脑的历史，手机上不用装 copym）：
+1. 设置 › 同步 打开「与青简输入法互通」，重启 copym（或在 config.toml 写 `qingjian_sync = true`）。
+2. 打开同步面板（`:sync`）点「生成配对码」，或运行 `copym qingjian code`。
+3. 手机上的青简：「剪贴板 › 局域网同步 › 附近的设备」点「copym · 电脑名」，输入配对码；找不到时点「手动输入地址」，填 copym 显示的地址。
+
+反过来也行：面板里「附近的青简设备」点「配对」，填对方青简显示的配对码（命令行 `copym qingjian pair 码@IP:端口`）。电脑上监听 53329 端口（`qingjian_port`），防火墙需要放行；同时装了电脑版青简也不冲突（它用 53319）。
 
 ### 命令行
 
@@ -177,7 +193,9 @@ Start at login: turn it on in the settings (`Ctrl+,` in the popup, `⌘,` on mac
 | `'` + letter, `Tab`, `Ctrl+1…9` | Switch group |
 | `o` | Open a link or path |
 | `l` | Into the detail: `j`/`k` scroll, `/` find in it, `n`/`N` jump, `h`/`Esc` back |
+| `l` (image) / click the image | Zoom in: wheel or `+` `-` zoom, drag or `hjkl` move, `0` fit, `1` actual size, double-click toggles, `q`/`Esc` close (Android: tap the image, then pinch or double-tap) |
 | `e` | Edit the note (search finds notes too) |
+| `E` | Edit the text: the item keeps its place, pin and note; ⇧⏎ saves and copies |
 | `Space` | Action menu |
 | `:` | Commands such as `:restart`, `:set bg=dark`, `:set lang=zh` |
 | `?` | All keys and commands |
@@ -220,6 +238,20 @@ Android does not let apps read the clipboard in the background, so on the phone:
 - **Computer → phone**: after pairing, copies from the computer show up on the phone; tap one to copy it.
 - **Phone → computer**: open copym after copying and it saves the clipboard, or share from any app to "保存到 copym" (save to copym), or use the "保存剪贴板" (save clipboard) quick settings tile.
 
+**With the [Qingjian keyboard](https://gitlab.com/qingjian-team/qingjian), copies are recorded in the background**: Android lets only the current keyboard read the clipboard in the background; Qingjian passes what it reads on to copym through its LAN sync.
+1. copym: "Sync › Qingjian keyboard", tap "Show a pairing code".
+2. Qingjian: "Clipboard › LAN sync", turn sync on, tap "Enter address", enter `127.0.0.1:53329`, then the code copym shows.
+3. Turn on "Keep syncing in the background" in copym's menu so copym keeps running and copies arrive within seconds. Without it Android freezes copym in the background and the copies arrive the next time you open copym.
+
+Receive only: nothing in copym goes to Qingjian, and deleting on either side does not delete on the other. With "Visible on the LAN" on, Qingjian on other devices (like a computer) can find and pair with copym too.
+
+**copym on a computer can receive from Qingjian too** (what Qingjian on the phone copies goes straight into the computer's history; copym need not be on the phone):
+1. Settings › Sync, turn on "Qingjian keyboard" and restart copym (or set `qingjian_sync = true` in config.toml).
+2. In the sync panel (`:sync`) click "show a pairing code", or run `copym qingjian code`.
+3. Qingjian on the phone: "Clipboard › LAN sync › Nearby devices", tap "copym · computer name" and enter the code; if it is not listed, tap "Enter address" and enter the address copym shows.
+
+The other way round works too: under "Qingjian devices nearby" click "pair" and enter the code that Qingjian shows (`copym qingjian pair CODE@IP:PORT` on the command line). copym listens on port 53329 (`qingjian_port`), so allow it through the firewall; Qingjian's desktop app can run alongside (it uses 53319).
+
 The Android app is in Chinese only for now.
 
 ### Command line
@@ -254,6 +286,6 @@ cargo build --release    # target/release/copym
 
 ## License / 许可证
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The built-in OCR model (PP-OCRv6 from PaddleOCR) is Apache-2.0, see [models/ppocr](models/ppocr/README.md); the UI font is Maple Mono NF CN and the key symbol font is cut from Adwaita Sans, both SIL OFL 1.1, see [assets/fonts](assets/fonts/README.md).
+Licensed under [GPL-3.0-or-later](LICENSE) (releases up to v0.2.6 were MIT OR Apache-2.0). The Qingjian-compatible sync in [crates/qingjian-clipboard-sync](crates/qingjian-clipboard-sync/README.md) comes from [Qingjian](https://gitlab.com/qingjian-team/qingjian), GPL-3.0-or-later. The built-in OCR model (PP-OCRv6 from PaddleOCR) is Apache-2.0, see [models/ppocr](models/ppocr/README.md); the UI font is Maple Mono NF CN and the key symbol font is cut from Adwaita Sans, both SIL OFL 1.1, see [assets/fonts](assets/fonts/README.md).
 
-可任选 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 许可证。内置的 OCR 模型（PaddleOCR 的 PP-OCRv6）为 Apache-2.0，见 [models/ppocr](models/ppocr/README.md)；界面字体 Maple Mono NF CN 与截取自 Adwaita Sans 的按键符号字体均为 SIL OFL 1.1，见 [assets/fonts](assets/fonts/README.md)。
+采用 [GPL-3.0-or-later](LICENSE) 许可证（v0.2.6 及之前的版本为 MIT 或 Apache-2.0 任选）。与青简互通的同步代码 [crates/qingjian-clipboard-sync](crates/qingjian-clipboard-sync/README.md) 来自[青简输入法](https://gitlab.com/qingjian-team/qingjian)，同为 GPL-3.0-or-later。内置的 OCR 模型（PaddleOCR 的 PP-OCRv6）为 Apache-2.0，见 [models/ppocr](models/ppocr/README.md)；界面字体 Maple Mono NF CN 与截取自 Adwaita Sans 的按键符号字体均为 SIL OFL 1.1，见 [assets/fonts](assets/fonts/README.md)。

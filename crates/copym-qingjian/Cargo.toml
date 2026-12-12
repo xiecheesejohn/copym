@@ -1,0 +1,15 @@
+[package]
+name = "copym-qingjian"
+version = "0.2.7"
+edition = "2024"
+description = "Receive what the Qingjian input method copies, through Qingjian's own LAN sync (desktop and Android)"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/xiecheesejohn/copym"
+publish = false
+
+[dependencies]
+copym-core = { path = "../copym-core" }
+qingjian-clipboard-sync = { path = "../qingjian-clipboard-sync" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

@@ -16,6 +16,10 @@ pub struct Config {
     /// Global shortcut. Alt = Option on macOS. Works on Windows, macOS, X11 and KDE Wayland;
     /// on other Wayland desktops bind `copym show` in the system settings.
     pub hotkey: String,
+    /// Global shortcut that pastes the next item of the paste queue
+    /// (select items with V in the popup, then P). Empty = none; bind
+    /// `copym paste-next` in the system settings instead.
+    pub paste_next_hotkey: String,
     /// Skip content marked as secret by password managers
     /// (x-kde-passwordManagerHint, ExcludeClipboardContentFromMonitorProcessing,
     /// org.nspasteboard.ConcealedType, ...).
@@ -73,6 +77,11 @@ pub struct Config {
     pub sync_history_items: usize,
     /// Extra peers to connect to when mDNS is blocked, e.g. ["192.168.1.20:47800"].
     pub sync_peers: Vec<String>,
+    /// Receive what the Qingjian input method (on a phone, …) copies, through
+    /// Qingjian's own LAN sync. Opens a port and announces copym on the LAN.
+    pub qingjian_sync: bool,
+    /// TCP port for Qingjian (Qingjian itself uses 53319).
+    pub qingjian_port: u16,
     /// Format of the file; older files are upgraded once on load (missing = 0).
     #[serde(default)]
     pub config_version: u32,
@@ -91,6 +100,7 @@ impl Default for Config {
             max_image_bytes: 32 * 1024 * 1024,
             store_images: true,
             hotkey: "Alt+C".into(),
+            paste_next_hotkey: "Alt+Shift+V".into(),
             respect_password_hints: true,
             ignore_apps: [
                 "bitwarden",
@@ -128,6 +138,8 @@ impl Default for Config {
             sync_max_image_bytes: 8 * 1024 * 1024,
             sync_history_items: 200,
             sync_peers: Vec::new(),
+            qingjian_sync: false,
+            qingjian_port: 53329,
             config_version: CONFIG_VERSION,
         }
     }
@@ -218,6 +230,7 @@ fn with_values(text: &str, values: &[(&str, toml_edit::Value)]) -> Result<String
 /// Settings the daemon only reads at start.
 pub const RESTART_KEYS: &[&str] = &[
     "hotkey",
+    "paste_next_hotkey",
     "keep_popup_loaded",
     "poll_interval_ms",
     "restore_empty_clipboard",
@@ -237,6 +250,8 @@ pub const RESTART_KEYS: &[&str] = &[
     "sync_max_image_bytes",
     "sync_history_items",
     "sync_peers",
+    "qingjian_sync",
+    "qingjian_port",
 ];
 
 impl Config {

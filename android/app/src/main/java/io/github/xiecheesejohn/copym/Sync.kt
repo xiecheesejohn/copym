@@ -114,17 +114,19 @@ internal fun SyncSheet(sync: SyncState, onDismiss: () -> Unit) {
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).navigationBarsPadding().padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("局域网同步", style = MaterialTheme.typography.titleLarge)
+            Text(tr("局域网同步", "LAN sync"), style = MaterialTheme.typography.titleLarge)
             if (!sync.enabled) {
-                Text("同步不可用（网络初始化失败）", color = MaterialTheme.colorScheme.error)
+                Text(tr("同步不可用（网络初始化失败）", "Sync is unavailable (network setup failed)"), color = MaterialTheme.colorScheme.error)
+                HorizontalDivider()
+                QingjianSection(Prefs(ctx).backgroundSync)
                 return@Column
             }
             Text(
-                "本机：${sync.name} · " + if (sync.paired) "已加入同步组" else "未配对",
+                tr("本机：${sync.name} · ", "This device: ${sync.name} · ") + if (sync.paired) tr("已加入同步组", "in a sync group") else tr("未配对", "not paired"),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (sync.peers.isEmpty()) {
-                Text(if (sync.paired) "暂无在线设备" else "与电脑或其他手机配对后，复制的内容会在设备之间同步（只进入历史，不会改动剪贴板）。")
+                Text(if (sync.paired) tr("暂无在线设备", "No devices online") else tr("与电脑或其他手机配对后，复制的内容会在设备之间同步（只进入历史，不会改动剪贴板）。", "After pairing with a computer or another phone, copies are synced between devices (into the history only; the clipboard is never changed)."))
             } else {
                 sync.peers.forEach { p ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -139,10 +141,10 @@ internal fun SyncSheet(sync: SyncState, onDismiss: () -> Unit) {
 
             val active = pairing?.takeIf { it.expiresAt > now && sync.code == it.code }
             if (active != null) {
-                Text("在另一台设备上输入配对码：", style = MaterialTheme.typography.bodyMedium)
+                Text(tr("在另一台设备上输入配对码：", "Enter this pairing code on the other device:"), style = MaterialTheme.typography.bodyMedium)
                 Text(active.code, fontSize = 40.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, letterSpacing = 2.sp)
                 Text(
-                    "${(active.expiresAt - now) / 1000} 秒内有效 · 自动发现失败时可输入：${active.code}@${active.addrs.firstOrNull() ?: ""}",
+                    tr("${(active.expiresAt - now) / 1000} 秒内有效 · 自动发现失败时可输入：${active.code}@${active.addrs.firstOrNull() ?: ""}", "Valid for ${(active.expiresAt - now) / 1000} s · if discovery fails, enter: ${active.code}@${active.addrs.firstOrNull() ?: ""}"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -154,10 +156,10 @@ internal fun SyncSheet(sync: SyncState, onDismiss: () -> Unit) {
                             runCatching { parsePairing(Native.pairStart()) }.onFailure { message = it.message }.getOrNull()
                         }
                     }
-                }, modifier = Modifier.fillMaxWidth()) { Text("添加设备（生成配对码）") }
+                }, modifier = Modifier.fillMaxWidth()) { Text(tr("添加设备（生成配对码）", "Add a device (show a pairing code)")) }
             }
 
-            Text("加入另一台设备的同步组", style = MaterialTheme.typography.titleSmall)
+            Text(tr("加入另一台设备的同步组", "Join another device's sync group"), style = MaterialTheme.typography.titleSmall)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = code,
@@ -170,18 +172,18 @@ internal fun SyncSheet(sync: SyncState, onDismiss: () -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 Button(enabled = !busy && code.count { it.isDigit() } >= 8, onClick = {
                     busy = true
-                    message = "正在查找并配对…"
+                    message = tr("正在查找并配对…", "Looking for the device and pairing…")
                     scope.launch {
                         val r = withContext(Dispatchers.IO) { runCatching { Native.join(code) } }
                         busy = false
-                        message = r.fold({ code = ""; "已加入 $it 的同步组" }, { "配对失败：${it.message}" })
+                        message = r.fold({ code = ""; tr("已加入 $it 的同步组", "Joined the sync group of $it") }, { tr("配对失败：${it.message}", "Pairing failed: ${it.message}") })
                     }
-                }) { Text("加入") }
+                }) { Text(tr("加入", "Join")) }
             }
             message?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
 
             HorizontalDivider()
-            Text("手动地址（网络屏蔽自动发现时使用，重启 App 生效）", style = MaterialTheme.typography.bodySmall)
+            Text(tr("手动地址（网络屏蔽自动发现时使用，重启 App 生效）", "Manual addresses (when the network blocks discovery; applies after restarting the app)"), style = MaterialTheme.typography.bodySmall)
             OutlinedTextField(
                 value = peers,
                 onValueChange = { peers = it; Prefs(ctx).peers = it },
@@ -191,25 +193,28 @@ internal fun SyncSheet(sync: SyncState, onDismiss: () -> Unit) {
             )
             if (sync.paired) {
                 OutlinedButton(onClick = { confirmLeave = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text("退出同步组", color = MaterialTheme.colorScheme.error)
+                    Text(tr("退出同步组", "Leave the sync group"), color = MaterialTheme.colorScheme.error)
                 }
             }
+
+            HorizontalDivider()
+            QingjianSection(Prefs(ctx).backgroundSync)
         }
     }
 
     if (confirmLeave) {
         AlertDialog(
             onDismissRequest = { confirmLeave = false },
-            title = { Text("退出同步组？") },
-            text = { Text("本机会忘记组密钥并断开所有设备。历史记录会保留。") },
+            title = { Text(tr("退出同步组？", "Leave the sync group?")) },
+            text = { Text(tr("本机会忘记组密钥并断开所有设备。历史记录会保留。", "This device forgets the group key and disconnects from all devices. The history is kept.")) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmLeave = false
                     pairing = null
                     scope.launch(Dispatchers.IO) { runCatching { Native.leave() } }
-                }) { Text("退出") }
+                }) { Text(tr("退出", "Quit")) }
             },
-            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text(tr("取消", "Cancel")) } },
         )
     }
 }

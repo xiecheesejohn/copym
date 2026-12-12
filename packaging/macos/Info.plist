@@ -16,6 +16,6 @@
   <!-- Background utility: no Dock icon, no menu bar -->
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>MIT OR Apache-2.0</string>
+  <key>NSHumanReadableCopyright</key><string>GPL-3.0-or-later</string>
 </dict>
 </plist>

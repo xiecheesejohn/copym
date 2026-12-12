@@ -136,11 +136,41 @@ fn shots() {
                 a.selected = 0;
                 a.actions = Some(0);
             });
+            // marked items (v / V) and what can be done with them
+            shoot(&format!("visual-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                a.selected = 1;
+                a.toggle_mark();
+                a.selected = 3;
+                a.toggle_visual();
+                a.selected = 4;
+                a.update_visual();
+            });
+            shoot(&format!("visual-menu-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                a.selected = 1;
+                a.toggle_mark();
+                a.selected = 2;
+                a.toggle_mark();
+                a.actions = Some(0);
+            });
+            shoot(&format!("merge-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                a.merge = Some(super::multi::Merge::new(vec!["alice@example.com".into(), "bob@example.com".into(), "carol@example.com".into()]));
+            });
+            shoot(&format!("fill-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                let text = t!("{{input:称呼}}您好，\n\n您的订单 {{input:订单号=#1024}} 已于 {{date}} 发货。\n\n—— {{input:署名=客服小王}}", "Hi {{input:name}},\n\nyour order {{input:order=#1024}} shipped on {{date}}.\n\n— {{input:signature=Support}}");
+                a.fill = Some(super::snippet::Fill::new(text.into(), true));
+            });
             // an item with a note, and the note dialog
             shoot(&format!("note-{t}-{l}"), app(theme, lang), WINDOW, |a| a.selected = 2);
             shoot(&format!("note-edit-{t}-{l}"), app(theme, lang), WINDOW, |a| {
                 a.selected = 2;
                 a.edit_note();
+            });
+            // editing the text of an item
+            shoot(&format!("edit-text-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                a.selected = 0;
+                let mut ed = super::edit::TextEditor::new(a.items[0].id, "ssh deploy@10.0.0.7 -p 2222\ncd /srv/app && git pull\nsudo systemctl restart app\n".into());
+                ed.text.push_str("journalctl -u app -f\n");
+                a.edit = Some(ed);
             });
             // the detail pane with the keyboard, finding inside a long text
             shoot(&format!("detail-find-{t}-{l}"), app(theme, lang), WINDOW, |a| {
@@ -149,6 +179,13 @@ fn shots() {
                 a.dview.id = 1;
                 a.dview.focused = true;
                 a.dview.find = "0042".into();
+            });
+            shoot(&format!("detail-lines-{t}-{l}"), app(theme, lang), WINDOW, |a| {
+                let body: String = (1..=80).map(|n| format!("{n:>3}  line of a long log, request id {n:04} copym ok\n")).collect();
+                a.detail = Some((1, Detail::Text { kind: TextKind::Code, body }));
+                a.dview.id = 1;
+                a.dview.focused = true;
+                a.dview.cursor = 3;
             });
             for section in 0..6 {
                 shoot(&format!("settings{section}-{t}-{l}"), app(theme, lang), WINDOW, |a| {
@@ -160,4 +197,71 @@ fn shots() {
         }
     }
     set_lang(Lang::Zh);
+}
+
+#[test]
+#[ignore = "renders PNGs; run with COPYM_SHOTS=dir"]
+fn zoom_shots() {
+    let Some(dir) = std::env::var_os("COPYM_SHOTS") else { return };
+    for (name, scale) in [("zoom-fit", None), ("zoom-4x", Some(4.0))] {
+        let mut fonts_ready = false;
+        let mut harness = Harness::builder().with_size(WINDOW).with_pixels_per_point(2.0).with_accessibility_check(false).build_ui_state(
+            move |ui, app: &mut App| {
+                if !fonts_ready {
+                    setup_ctx(ui.ctx(), &app.cfg);
+                    app.zoom_test(ui.ctx(), 320, 200, scale);
+                    fonts_ready = true;
+                    return;
+                }
+                app.draw(ui)
+            },
+            app("dark", Lang::Zh),
+        );
+        for _ in 0..6 {
+            harness.step();
+        }
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        harness.render().expect("render").save(&path).expect("save");
+        eprintln!("wrote {}", path.display());
+    }
+}
+
+#[test]
+#[ignore]
+fn qingjian_shots() {
+    use copym_qingjian::{NearbyInfo, PeerInfo, Status};
+    for (name, lang, paired) in [("qingjian-zh", Lang::Zh, true), ("qingjian-en", Lang::En, false)] {
+        shoot(name, app("dark", lang), Vec2::new(760.0, 900.0), |app| {
+            app.sync_open = true;
+            app.sync_polled = Some(Instant::now() + Duration::from_secs(3600));
+            app.sync = Some(SyncInfo {
+                enabled: true,
+                paired: false,
+                device_name: "fedora-laptop".into(),
+                device_id: "x".into(),
+                port: 47800,
+                peers: Vec::new(),
+                pairing_code: None,
+            });
+            let peers = if paired {
+                vec![PeerInfo { id: "a".into(), name: "青简 · Pixel 8".into(), address: Some("192.168.50.20:53319".into()), status: "connected".into(), last_seen: Some(now_secs() - 120) }]
+            } else {
+                Vec::new()
+            };
+            app.qingjian.status = Some(Status {
+                port: 53329,
+                lan: true,
+                id: "me".into(),
+                pairing: if paired { "idle" } else { "showing" }.into(),
+                received: if paired { 42 } else { 0 },
+                lan_address: Some("192.168.50.12:53329".into()),
+                peers,
+                nearby: vec![NearbyInfo { id: "b".into(), name: "青简 · MacBook".into(), model: "MacBook".into(), address: "192.168.50.31:53319".into() }],
+                ..Default::default()
+            });
+            if !paired {
+                app.qingjian.code = Some(("713600".into(), Some("192.168.50.12:53329".into())));
+            }
+        });
+    }
 }

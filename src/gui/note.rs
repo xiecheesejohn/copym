@@ -70,7 +70,7 @@ impl App {
             if std::mem::take(&mut ed.fresh) {
                 r.request_focus();
             }
-            ui.label(RichText::new(t!("搜索时会一并搜索备注 · 留空即删除 · 备注不参与同步", "search finds notes too · empty removes it · notes are not synced")).size(11.5).color(pal.faint));
+            ui.label(RichText::new(t!("搜索时会一并搜索备注 · 留空即删除 · 会同步到已配对设备", "search finds notes too · empty removes it · synced to paired devices")).size(11.5).color(pal.faint));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;

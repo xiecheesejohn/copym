@@ -11,7 +11,8 @@
 //!   read only for previews, search hits and rule checks).
 //! * `blob`  : PNG payloads and thumbnails.
 //! * `ocr`   : text recognized in images ("" = processed, nothing found).
-//! * `note`  : notes typed by the user (searched like the text, not synced).
+//! * `note`  : notes typed by the user (searched like the text).
+//! * `note_at`: when the note of a content hash last changed (also removals), for sync.
 //! * `fts`   : FTS5 trigram index over text / OCR text / source app. It is
 //!   contentless with `detail=none` (row ids only, no positions), which keeps
 //!   it near the size of the text itself; every candidate is checked again
@@ -55,6 +56,11 @@ const COUNT_CAP: usize = 1000;
 /// `clear` records tombstones (for sync) for at most this many newest items.
 const CLEAR_TOMBS: usize = 10_000;
 const ID_SHIFT: u32 = 20;
+
+/// When the item with this id was copied (ids start with the time).
+pub fn id_created(id: u64) -> i64 {
+    (id >> ID_SHIFT) as i64
+}
 const SCAN_BATCH: i64 = 256;
 /// How long the exact (all-terms) index query may run before the search
 /// falls back to one term plus text checks.
@@ -89,6 +95,7 @@ CREATE TABLE IF NOT EXISTS body(id INTEGER PRIMARY KEY, z BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS blob(id INTEGER PRIMARY KEY, png BLOB NOT NULL, thumb BLOB);
 CREATE TABLE IF NOT EXISTS ocr(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS note(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS note_at(hash INTEGER PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tomb(hash INTEGER PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS views(
@@ -529,11 +536,57 @@ impl Store {
         self.db.query_row("SELECT text FROM note WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)
     }
 
-    /// Set the note of an item (empty = remove it).
-    pub fn set_note(&mut self, id: u64, note: &str) -> R<()> {
+    /// Set the note of an item (empty = remove it). Returns the change to
+    /// send to other devices: (hash, note, changed_at).
+    pub fn set_note(&mut self, id: u64, note: &str) -> R<Option<(u64, String, i64)>> {
         let note = note.trim();
+        let Some(hash) = self.hash_of(id) else { return Ok(None) };
+        let at = now_secs().max(self.note_at(hash)?.map_or(0, |a| a + 1));
+        self.write_note(id, note, hash, at)?;
+        Ok(Some((hash, note.to_string(), at)))
+    }
+
+    fn note_at(&self, hash: u64) -> R<Option<i64>> {
+        self.db.query_row("SELECT at FROM note_at WHERE hash = ?1", [hash as i64], |r| r.get(0)).optional().map_err(e)
+    }
+
+    /// Notes of recent items, removed ones too: (hash, note, changed_at).
+    pub fn sync_notes(&self, limit: usize) -> Vec<(u64, String, i64)> {
+        let sql = "SELECT a.hash, coalesce(n.text, ''), a.at FROM note_at a JOIN items i ON i.hash = a.hash
+                   LEFT JOIN note n ON n.id = i.id ORDER BY a.at DESC LIMIT ?1";
+        let Ok(mut st) = self.db.prepare(sql) else { return Vec::new() };
+        st.query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    /// The note of the item with this content: (note, changed_at).
+    pub fn sync_note_of(&self, hash: u64) -> Option<(String, i64)> {
+        let at = self.note_at(hash).ok()??;
+        let id = self.id_of_hash(hash).ok()??.0;
+        Some((self.note_of(id).ok()?.unwrap_or_default(), at))
+    }
+
+    /// Apply notes changed on another device; a change older than ours is
+    /// ignored. Returns how many notes changed.
+    pub fn apply_notes(&mut self, notes: &[(u64, String, i64)]) -> R<usize> {
+        let mut n = 0;
+        for (hash, note, at) in notes {
+            let Some((id, _, _)) = self.id_of_hash(*hash)? else { continue };
+            if self.note_at(*hash)?.is_some_and(|mine| mine >= *at) {
+                continue;
+            }
+            let note = note.trim();
+            if self.note_of(id)?.as_deref().unwrap_or("") != note {
+                n += 1;
+            }
+            self.write_note(id, note, *hash, *at)?;
+        }
+        Ok(n)
+    }
+
+    fn write_note(&mut self, id: u64, note: &str, hash: u64, at: i64) -> R<()> {
         let tx = self.db.transaction().map_err(e)?;
         let Some(row) = fetch_rows(&tx, &[id], true)?.into_iter().next() else { return Ok(()) };
+        tx.execute("INSERT OR REPLACE INTO note_at(hash, at) VALUES (?1, ?2)", params![hash as i64, at]).map_err(e)?;
         if note.is_empty() {
             tx.execute("DELETE FROM note WHERE id = ?1", [id as i64]).map_err(e)?;
         } else {
@@ -542,6 +595,40 @@ impl Store {
         tx.execute("DELETE FROM fts WHERE rowid = ?1", [id as i64]).map_err(e)?;
         fts_insert(&tx, id, row.haystack(), row.meta.source.as_deref())?;
         tx.commit().map_err(e)
+    }
+
+    /// Replace the text of an item, keeping its id (place in the list), pin
+    /// group, note and source. An identical other item is folded into it.
+    /// Returns the tombstones of what was replaced (for sync), empty when
+    /// nothing changed.
+    pub fn edit_text(&mut self, id: u64, text: String) -> R<Vec<(u64, i64)>> {
+        if text.is_empty() {
+            return Err(crate::t!("内容不能为空", "the text cannot be empty").into());
+        }
+        let Some(row) = self.rows_by_ids(&[id], false)?.into_iter().next() else {
+            return Err(crate::t!("条目不存在", "item not found").into());
+        };
+        if row.meta.kind != Kind::Text {
+            return Err(crate::t!("只能编辑文本", "only text can be edited").into());
+        }
+        let content = Content::Text(text);
+        let hash = content.hash();
+        if hash == row.meta.hash {
+            return Ok(Vec::new());
+        }
+        let mut board = row.meta.board;
+        if let Some((dup, _, b)) = self.id_of_hash(hash)? {
+            board = board.max(b);
+            self.remove_ids(&[dup])?;
+        }
+        let at = now_secs().max(row.meta.created);
+        self.write(id, content, row.meta.source.clone(), row.meta.created, board, None, Some(id))?;
+        if row.meta.note.is_some() {
+            // the note now belongs to the new text: let other devices know
+            self.db.execute("INSERT OR REPLACE INTO note_at(hash, at) VALUES (?1, ?2)", params![hash as i64, now_secs()]).map_err(e)?;
+        }
+        self.db.execute("INSERT OR REPLACE INTO tomb(hash, at) VALUES (?1, ?2)", params![row.meta.hash as i64, at]).map_err(e)?;
+        Ok(vec![(row.meta.hash, at)])
     }
 
     fn ocr_of(&self, id: u64) -> R<Option<String>> {

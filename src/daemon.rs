@@ -25,10 +25,22 @@ struct Shared {
     ocr_name: Option<String>,
     filters: std::sync::RwLock<Filters>,
     sync: OnceLock<copym_sync::Engine>,
+    /// Receives what the Qingjian input method copies (`qingjian_sync`).
+    qingjian: OnceLock<copym_qingjian::Qingjian>,
     sync_images: bool,
     sync_max_image: usize,
     /// Newer release found by the update check.
     update: Mutex<Option<copym_core::model::UpdateInfo>>,
+    /// Content we put on the clipboard that must not be recorded (hash, when).
+    skip: Mutex<Option<(u64, std::time::Instant)>>,
+    queue: Mutex<PasteQueue>,
+    paste_next_hotkey: String,
+}
+
+#[derive(Default)]
+struct PasteQueue {
+    ids: std::collections::VecDeque<u64>,
+    total: usize,
 }
 
 impl Shared {
@@ -87,8 +99,60 @@ impl Shared {
                     Response::Ok
                 }
                 Request::SetNote { id, note } => {
-                    self.store.lock().unwrap().set_note(id, &note)?;
+                    let change = self.store.lock().unwrap().set_note(id, &note)?;
+                    if let (Some(s), Some(c)) = (self.sync.get(), change) {
+                        s.broadcast_notes(vec![c]);
+                    }
                     Response::Ok
+                }
+                Request::EditText { id, text, copy } => {
+                    let tombs = self.store.lock().unwrap().edit_text(id, text.clone())?;
+                    if let Some(s) = self.sync.get() {
+                        if !tombs.is_empty() {
+                            s.broadcast_delete(tombs);
+                            let item = Content::Text(text.clone());
+                            let hash = item.hash();
+                            if let Some(item) = self.to_sync_item(&item, copym_core::store::id_created(id)) {
+                                s.broadcast_item(item);
+                            }
+                            if let Some((note, at)) = self.store.lock().unwrap().sync_note_of(hash) {
+                                s.broadcast_notes(vec![(hash, note, at)]);
+                            }
+                        }
+                    }
+                    if copy {
+                        let content = Content::Text(text);
+                        self.writer.lock().unwrap().set(&content)?;
+                        let source = self.store.lock().unwrap().source(id);
+                        self.store.lock().unwrap().insert(content, source)?;
+                    }
+                    Response::Ok
+                }
+                Request::CopyText { text, record } => {
+                    let content = Content::Text(text);
+                    self.set_clipboard(&content, record)?;
+                    if record {
+                        self.store.lock().unwrap().insert(content, None)?;
+                    }
+                    Response::Ok
+                }
+                Request::QueueStart { ids } => {
+                    let mut ids: std::collections::VecDeque<u64> = ids.into();
+                    let first = ids.pop_front().ok_or(t!("没有选中条目", "no items selected"))?;
+                    let content = self.store.lock().unwrap().get(first)?.ok_or(t!("条目不存在", "item not found"))?;
+                    self.set_clipboard(&content, false)?;
+                    let total = ids.len() + 1;
+                    *self.queue.lock().unwrap() = PasteQueue { ids, total };
+                    self.queue_info()
+                }
+                Request::PasteNext => {
+                    self.paste_next()?;
+                    self.queue_info()
+                }
+                Request::QueueInfo => self.queue_info(),
+                Request::QueueClear => {
+                    *self.queue.lock().unwrap() = PasteQueue::default();
+                    self.queue_info()
                 }
                 Request::SetPin { id, board } => {
                     self.store.lock().unwrap().set_pin(id, board)?;
@@ -128,6 +192,28 @@ impl Shared {
                     if let Some(s) = self.sync.get() {
                         s.leave().map_err(|e| e.to_string())?;
                     }
+                    Response::Ok
+                }
+                Request::QingjianStatus => Response::Json(self.qingjian()?.status_json()),
+                Request::QingjianPair { code } => {
+                    self.qingjian()?.pair(&code)?;
+                    Response::Ok
+                }
+                Request::QingjianBeginPairing => {
+                    let q = self.qingjian()?;
+                    let code = q.begin_pairing()?;
+                    Response::Pairing { code, addrs: q.status().lan_address.into_iter().collect(), expires_secs: 120 }
+                }
+                Request::QingjianCancelPairing => {
+                    self.qingjian()?.cancel_pairing();
+                    Response::Ok
+                }
+                Request::QingjianUnpair { id } => {
+                    self.qingjian()?.unpair(&id)?;
+                    Response::Ok
+                }
+                Request::QingjianSync => {
+                    self.qingjian()?.sync_now();
                     Response::Ok
                 }
                 Request::SetPaused(p) => {
@@ -208,6 +294,42 @@ impl Shared {
     }
 
     /// Convert stored content to the sync wire format (None if not shareable).
+    /// Put content on the clipboard; `record: false` keeps the copy we are
+    /// about to see out of the history.
+    fn set_clipboard(&self, content: &Content, record: bool) -> Result<(), String> {
+        if !record {
+            *self.skip.lock().unwrap() = Some((content.hash(), std::time::Instant::now()));
+        }
+        self.writer.lock().unwrap().set(content)
+    }
+
+    /// Was this copy made by us with `record: false`?
+    fn skipped(&self, content: &Content) -> bool {
+        let mut skip = self.skip.lock().unwrap();
+        match *skip {
+            Some((h, at)) if h == content.hash() && at.elapsed() < std::time::Duration::from_secs(10) => {
+                *skip = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn queue_info(&self) -> Response {
+        let q = self.queue.lock().unwrap();
+        Response::Queue { left: q.ids.len() as u32, total: q.total as u32, hotkey: self.paste_next_hotkey.clone() }
+    }
+
+    /// The paste-next hotkey: the next queued item onto the clipboard, then
+    /// the paste keys once the hotkey's own modifiers are up.
+    fn paste_next(&self) -> Result<(), String> {
+        let id = self.queue.lock().unwrap().ids.pop_front().ok_or(t!("粘贴队列是空的", "the paste queue is empty"))?;
+        let content = self.store.lock().unwrap().get(id)?.ok_or(t!("条目不存在", "item not found"))?;
+        self.set_clipboard(&content, false)?;
+        crate::paste::wait_modifiers_released(std::time::Duration::from_millis(1500));
+        crate::paste::send(&self.paste_shortcut.lock().unwrap().clone())
+    }
+
     fn to_sync_item(&self, content: &Content, created: i64) -> Option<copym_sync::SyncItem> {
         Some(match content {
             Content::Text(t) => copym_sync::SyncItem {
@@ -232,6 +354,12 @@ impl Shared {
                 }
             }
         })
+    }
+
+    fn qingjian(&self) -> Result<&copym_qingjian::Qingjian, String> {
+        self.qingjian
+            .get()
+            .ok_or_else(|| t!("与青简互通未开启（设置 › 同步，或 config.toml 中 qingjian_sync = true，重启后生效）", "the Qingjian link is off (settings › sync, or qingjian_sync = true in config.toml; restart)").into())
     }
 
     fn queue_ocr(&self, id: u64) {
@@ -433,9 +561,13 @@ pub fn run() -> Result<(), String> {
         ocr_name: ocr.as_ref().map(Ocr::name),
         filters: std::sync::RwLock::new(Filters::new(&cfg)),
         sync: OnceLock::new(),
+        qingjian: OnceLock::new(),
         sync_images: cfg.sync_images,
         sync_max_image: cfg.sync_max_image_bytes,
         update: Mutex::new(None),
+        skip: Mutex::new(None),
+        queue: Mutex::new(PasteQueue::default()),
+        paste_next_hotkey: cfg.paste_next_hotkey.trim().to_string(),
     });
 
     // Store upkeep (group views): short steps so requests never wait long for the lock.
@@ -507,6 +639,25 @@ pub fn run() -> Result<(), String> {
         }
     }
 
+    // The Qingjian input method (on a phone, ...) passes its copies on.
+    if cfg.qingjian_sync {
+        let opts = copym_qingjian::Options {
+            dir: config::data_dir().join("qingjian"),
+            name: format!("copym · {}", cfg.device_name()),
+            listen: std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, cfg.qingjian_port)),
+            own_discovery: true,
+            max_text_bytes: cfg.max_text_bytes,
+            max_image_bytes: cfg.max_image_bytes,
+        };
+        match copym_qingjian::Qingjian::start(opts, Arc::new(QingjianSink(Arc::downgrade(&shared)))) {
+            Ok(q) => {
+                eprintln!("copym: Qingjian link on port {}", q.port());
+                let _ = shared.qingjian.set(q);
+            }
+            Err(e) => eprintln!("copym: Qingjian link unavailable: {e}"),
+        }
+    }
+
     // OCR worker: one low-priority thread, processes new images and backfills old ones.
     if let Some(ocr) = ocr {
         {
@@ -569,7 +720,7 @@ pub fn run() -> Result<(), String> {
             .name("recorder".into())
             .spawn(move || {
                 for ev in rx {
-                    if shared.paused.load(Ordering::Relaxed) {
+                    if shared.paused.load(Ordering::Relaxed) || shared.skipped(&ev.content) {
                         continue;
                     }
                     if let Some(why) = shared.filters.read().unwrap().reject(&ev.content, ev.source.as_deref()) {
@@ -638,6 +789,23 @@ pub fn run() -> Result<(), String> {
             }),
         });
     }
+    if !cfg.paste_next_hotkey.trim().is_empty() {
+        let s = shared.clone();
+        keys.push(Hotkey {
+            action: "paste-next".into(),
+            label: t!("粘贴队列中的下一条", "Paste the next queued item").into(),
+            spec: cfg.paste_next_hotkey.trim().to_string(),
+            run: Box::new(move || {
+                let s = s.clone();
+                // waits for the keys to be released: not on the hotkey thread
+                std::thread::spawn(move || {
+                    if let Err(e) = s.paste_next() {
+                        eprintln!("copym: paste next: {e}");
+                    }
+                });
+            }),
+        });
+    }
     let (groups, _) = crate::groups::load();
     for (_, g) in groups.boards().filter(|(_, g)| !g.hotkey.trim().is_empty()) {
         let (s, board) = (shared.clone(), g.board);
@@ -664,7 +832,10 @@ pub fn run() -> Result<(), String> {
                     Err(e) if k.action == "toggle" => {
                         eprintln!("copym: no global hotkey ({e}); bind `copym show` to a shortcut in your desktop settings")
                     }
-                    Err(e) => eprintln!("copym: hotkey {}: {e}; bind `copym pin-current` to a shortcut in your desktop settings", k.spec),
+                    Err(e) => {
+                        let cmd = if k.action == "paste-next" { "copym paste-next" } else { "copym pin-current" };
+                        eprintln!("copym: hotkey {}: {e}; bind `{cmd}` to a shortcut in your desktop settings", k.spec)
+                    }
                 }
             }
         }
@@ -882,5 +1053,43 @@ impl copym_sync::Host for SyncHost {
         if let Err(e) = self.shared.store.lock().unwrap().delete_synced(deleted) {
             eprintln!("copym: store error: {e}");
         }
+    }
+
+    fn notes(&self) -> Vec<(u64, String, i64)> {
+        self.shared.store.lock().unwrap().sync_notes(self.history_items.max(1000))
+    }
+
+    fn note_of(&self, hash: u64) -> Option<(String, i64)> {
+        self.shared.store.lock().unwrap().sync_note_of(hash)
+    }
+
+    fn receive_notes(&self, notes: &[(u64, String, i64)]) {
+        if let Err(e) = self.shared.store.lock().unwrap().apply_notes(notes) {
+            eprintln!("copym: store error: {e}");
+        }
+    }
+}
+
+/// Items from the Qingjian input method go into history like synced ones:
+/// local rules apply, images get OCR, copym's own devices get them too.
+struct QingjianSink(std::sync::Weak<Shared>);
+
+impl copym_qingjian::Sink for QingjianSink {
+    fn receive(&self, content: Content, at: i64) -> Result<(), String> {
+        let Some(shared) = self.0.upgrade() else { return Ok(()) };
+        if shared.filters.read().unwrap().reject(&content, None).is_some() {
+            return Ok(());
+        }
+        let source = Some(t!("青简", "Qingjian").to_string());
+        let stored = copym_qingjian::store_received(&mut shared.store.lock().unwrap(), &content, at, source)?;
+        if let Some((id, created)) = stored {
+            if matches!(content, Content::Image { .. }) {
+                shared.queue_ocr(id);
+            }
+            if let (Some(sync), Some(item)) = (shared.sync.get(), shared.to_sync_item(&content, created)) {
+                sync.broadcast_item(item);
+            }
+        }
+        Ok(())
     }
 }

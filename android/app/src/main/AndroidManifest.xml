@@ -11,6 +11,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- the Qingjian keyboard: is it installed, open it (pairing in Qingjian's sync page) -->
+    <queries>
+        <package android:name="app.qingjian.inputmethod" />
+    </queries>
+
     <application
         android:name=".CopymApp"
         android:allowBackup="false"

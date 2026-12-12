@@ -139,6 +139,29 @@ pub enum Request {
     CheckUpdate { now: bool },
     /// Set the note of an item (empty = remove it).
     SetNote { id: u64, note: String },
+    /// Replace the text of an item (keeps its place, pin and note); `copy`
+    /// also puts it on the clipboard and moves it to the top.
+    EditText { id: u64, text: String, copy: bool },
+    /// Put a text on the clipboard; `record: false` keeps it out of the
+    /// history (a filled-in snippet).
+    CopyText { text: String, record: bool },
+    /// Paste these items one by one: the first goes on the clipboard now,
+    /// each `PasteNext` (hotkey / `copym paste-next`) pastes the next one.
+    QueueStart { ids: Vec<u64> },
+    PasteNext,
+    QueueInfo,
+    QueueClear,
+    /// The link with the Qingjian input method: answered with
+    /// [`Response::Json`] (`copym_qingjian::Status`).
+    QingjianStatus,
+    /// Pair with the Qingjian device showing `code`; `code@ip:port`.
+    QingjianPair { code: String },
+    /// Show a code for a Qingjian device to enter: [`Response::Pairing`].
+    QingjianBeginPairing,
+    QingjianCancelPairing,
+    QingjianUnpair { id: String },
+    /// Fetch what the paired Qingjian devices have now.
+    QingjianSync,
 }
 
 /// A release newer than the running build.
@@ -179,6 +202,10 @@ pub enum Response {
     Update(Option<UpdateInfo>),
     Ok,
     Err(String),
+    /// The paste queue: items left, all items, and the paste-next hotkey.
+    Queue { left: u32, total: u32, hotkey: String },
+    /// A structure owned by another crate, as JSON.
+    Json(String),
 }
 
 pub fn now_secs() -> i64 {

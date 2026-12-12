@@ -4,6 +4,7 @@
 //! `RuntimeException` with the message; structured results are JSON strings.
 
 pub mod app;
+pub mod qingjian;
 
 use app::{App, R};
 use jni::objects::{JByteArray, JClass, JString};
@@ -65,6 +66,7 @@ pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_open<'l>(
     data_dir: JString<'l>,
     device_name: JString<'l>,
     peers: JString<'l>,
+    qingjian_lan: jboolean,
 ) {
     guard(&mut env, (), |env| {
         if APP.get().is_some() {
@@ -75,7 +77,7 @@ pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_open<'l>(
         let dir = get_string(env, &data_dir)?;
         let name = get_string(env, &device_name)?;
         let peers = get_string(env, &peers)?;
-        let a = App::open(&dir, &name, app::SYNC_PORT, &peers, true)?;
+        let a = App::open(&dir, &name, app::SYNC_PORT, &peers, true, qingjian::LISTEN_PORT, qingjian_lan == JNI_TRUE)?;
         let _ = APP.set(a);
         Ok(())
     })
@@ -203,6 +205,79 @@ pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_leave<'l>(mut e
     guard(&mut env, (), |_| app()?.leave())
 }
 
+// -------------------------------------------------------------- qingjian --
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianStatus<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = app()?.qingjian_status();
+        new_string(env, &s)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianPair<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, code: JString<'l>) {
+    guard(&mut env, (), |env| {
+        let c = get_string(env, &code)?;
+        app()?.qingjian_pair(&c)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianUnpair<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, id: JString<'l>) {
+    guard(&mut env, (), |env| {
+        let id = get_string(env, &id)?;
+        app()?.qingjian_unpair(&id)
+    })
+}
+
+/// Restart the Qingjian link: open to the LAN or loopback only.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianSetLan<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, lan: jboolean) {
+    guard(&mut env, (), |_| app()?.start_qingjian(lan == JNI_TRUE))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianBeginPairing<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let code = app()?.qingjian_begin_pairing()?;
+        new_string(env, &code)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianCancelPairing<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) {
+    guard(&mut env, (), |_| app()?.qingjian_cancel_pairing())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianFound<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: JString<'l>,
+    name: JString<'l>,
+    model: JString<'l>,
+    address: JString<'l>,
+) {
+    guard(&mut env, (), |env| {
+        let (id, name, model, address) = (get_string(env, &id)?, get_string(env, &name)?, get_string(env, &model)?, get_string(env, &address)?);
+        app()?.qingjian_found(&id, &name, &model, &address)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianGone<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, id: JString<'l>) {
+    guard(&mut env, (), |env| {
+        let id = get_string(env, &id)?;
+        app()?.qingjian_gone(&id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianSync<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) {
+    guard(&mut env, (), |_| app()?.qingjian_sync())
+}
+
 // ---------------------------------------------------------------- groups --
 
 #[unsafe(no_mangle)]
@@ -275,5 +350,57 @@ pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_detail<'l>(mut 
     guard(&mut env, std::ptr::null_mut(), |env| {
         let s = app()?.detail(id as u64)?;
         new_string(env, &s)
+    })
+}
+
+/// Replace the text of an item; throws on failure (empty text, missing item).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_editText<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, id: jlong, text: JString<'l>) {
+    guard(&mut env, (), |env| {
+        let text = get_string(env, &text)?;
+        app()?.edit_text(id as u64, text)
+    })
+}
+
+/// Set the note of an item (empty = remove it).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_setNote<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, id: jlong, note: JString<'l>) {
+    guard(&mut env, (), |env| {
+        let note = get_string(env, &note)?;
+        app()?.set_note(id as u64, &note)
+    })
+}
+
+/// Snippet fields of a text: JSON `[[name, default], …]`, or null when the
+/// text has no placeholders.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_templateFields<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: JString<'l>) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let text = get_string(env, &text)?;
+        if !copym_core::template::is_template(&text) {
+            return Ok(std::ptr::null_mut());
+        }
+        let fields: Vec<(String, String)> = copym_core::template::fields(&text).into_iter().map(|f| (f.name, f.default)).collect();
+        new_string(env, &serde_json::to_string(&fields).map_err(|e| e.to_string())?)
+    })
+}
+
+/// Fill in a snippet. `inputs`: JSON object name -> value; `tz_offset`:
+/// seconds east of UTC; `clipboard`: what `{{clipboard}}` becomes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_templateExpand<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    text: JString<'l>,
+    inputs: JString<'l>,
+    tz_offset: jlong,
+    clipboard: JString<'l>,
+) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let text = get_string(env, &text)?;
+        let inputs: std::collections::HashMap<String, String> = serde_json::from_str(&get_string(env, &inputs)?).unwrap_or_default();
+        let clipboard = get_string(env, &clipboard)?;
+        let env_ = copym_core::template::Env { local_secs: copym_core::model::now_secs() + tz_offset, clipboard: &clipboard, inputs: &inputs };
+        new_string(env, &copym_core::template::expand(&text, &env_))
     })
 }

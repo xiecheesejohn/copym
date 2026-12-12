@@ -431,10 +431,30 @@ impl App {
                     choice(ui, "theme", &mut d.theme, &theme_options(), k);
                 });
                 row(ui, pal, rows, icons::KEYBOARD, t!("全局快捷键", "global shortcut"), restart_note, |ui, k| text(ui, &mut d.hotkey, "Alt+C", k));
+                row(ui, pal, rows, icons::LIST_ORDERED, t!("粘贴队列快捷键", "paste-queue shortcut"), t!("标记条目后按 P，再用它逐条粘贴 · 重启后生效", "mark items, press P, then paste them one by one · after a restart"), |ui, k| {
+                    text(ui, &mut d.paste_next_hotkey, "Alt+Shift+V", k)
+                });
                 row(ui, pal, rows, icons::POWER, t!("登录时自动启动", "start at login"), "", |ui, k| toggle(ui, pal, &mut st.autostart, k));
                 row(ui, pal, rows, icons::DOWNLOAD, t!("自动检查更新", "check for updates"), t!("每天一次，只提示不自动安装", "daily; never installs by itself"), |ui, k| {
                     toggle(ui, pal, &mut d.check_updates, k)
                 });
+                let (update_desc, update_button) = match (&self.update, self.update_job.is_some()) {
+                    (_, true) => (t!("正在检查…", "checking…").to_string(), t!("检查中", "checking").to_string()),
+                    (Some(u), _) => (tf!("有新版本 {}（当前 v{}）", "version {} is out (this is v{})", u.version, env!("CARGO_PKG_VERSION")), tf!("下载 v{}", "get v{}", u.version)),
+                    (None, _) => (tf!("当前版本 v{}", "this is v{}", env!("CARGO_PKG_VERSION")), t!("立即检查", "check now").to_string()),
+                };
+                let mut check = false;
+                row(ui, pal, rows, icons::REFRESH_CW, t!("检查更新", "check for updates"), &update_desc, |ui, k| {
+                    let b = ui.add_enabled(self.update_job.is_none(), egui::Button::new(&update_button));
+                    check = b.clicked() || (k.activate && self.update_job.is_none());
+                });
+                if check {
+                    let act = match &self.update {
+                        Some(u) => Act::OpenUpdate(u.url.clone()),
+                        None => Act::CheckUpdate,
+                    };
+                    let _ = self.run_act(ui.ctx(), act);
+                }
                 row(ui, pal, rows, icons::TYPE, t!("界面字体", "font"), t!("字体文件路径，留空用内置等宽字体", "font file; empty = built-in monospace"), |ui, k| {
                     text(ui, &mut d.font, t!("内置", "built-in"), k)
                 });
@@ -552,6 +572,10 @@ impl App {
                         r.request_focus();
                     }
                 });
+                row(ui, pal, rows, icons::KEYBOARD, t!("与青简输入法互通", "Qingjian keyboard"), t!("接收青简（如手机上）读到的剪贴板；配对用 :sync", "receive what Qingjian (e.g. on a phone) reads from the clipboard; pair with :sync"), |ui, k| {
+                    toggle(ui, pal, &mut d.qingjian_sync, k)
+                });
+                row(ui, pal, rows, icons::NETWORK, t!("青简端口", "Qingjian port"), t!("青简自己用 53319", "Qingjian itself uses 53319"), |ui, k| number(ui, &mut d.qingjian_port, 1024..=65535, 1.0, "", k));
                 ui.label(RichText::new(t!("同步相关设置重启后生效", "sync settings take effect after a restart")).size(11.0).color(pal.faint));
             }
         }

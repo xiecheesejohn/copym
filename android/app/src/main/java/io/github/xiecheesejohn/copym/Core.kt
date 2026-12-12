@@ -33,6 +33,17 @@ class Prefs(ctx: Context) {
     var peers: String
         get() = p.getString("peers", "") ?: ""
         set(v) = p.edit().putString("peers", v).apply()
+    /** Look for a newer release once a day (only tells, never installs). */
+    var checkUpdates: Boolean
+        get() = p.getBoolean("check_updates", true)
+        set(v) = p.edit().putBoolean("check_updates", v).apply()
+    var lastUpdateCheck: Long
+        get() = p.getLong("last_update_check", 0)
+        set(v) = p.edit().putLong("last_update_check", v).apply()
+    /** The Qingjian link is open to the LAN (announced with NsdManager), not only to this phone. */
+    var qingjianLan: Boolean
+        get() = p.getBoolean("qingjian_lan", false)
+        set(v) = p.edit().putBoolean("qingjian_lan", v).apply()
     var lastClipStamp: Long
         get() = p.getLong("last_clip_stamp", 0)
         set(v) = p.edit().putLong("last_clip_stamp", v).apply()
@@ -54,8 +65,10 @@ object Core {
             ?.createMulticastLock("copym-mdns")
             ?.apply { setReferenceCounted(false); acquire() }
         try {
-            Native.open(File(app.filesDir, "copym").absolutePath, deviceName(app), Prefs(app).peers)
+            val prefs = Prefs(app)
+            Native.open(File(app.filesDir, "copym").absolutePath, deviceName(app), prefs.peers, prefs.qingjianLan)
             ready = true
+            if (prefs.qingjianLan) QingjianNsd.start(app)
         } catch (e: Throwable) {
             error = e.message ?: e.toString()
         }
@@ -90,42 +103,42 @@ object Clip {
      * or null for "nothing to say". Call off the main thread.
      */
     fun save(ctx: Context, snap: Snapshot, force: Boolean): String? {
-        val clip = snap.clip ?: return if (force) "剪贴板是空的" else null
+        val clip = snap.clip ?: return if (force) tr("剪贴板是空的", "The clipboard is empty") else null
         val desc = clip.description
         val extras = desc.extras
         val prefs = Prefs(ctx)
         if (!force && snap.stamp != 0L && snap.stamp == prefs.lastClipStamp) return null
         prefs.lastClipStamp = snap.stamp
-        if (extras?.getBoolean(OWN) == true) return if (force) "已经在历史中" else null
-        if (extras?.getBoolean(SENSITIVE) == true) return "已跳过敏感内容（如密码）"
-        if (clip.itemCount == 0) return if (force) "剪贴板是空的" else null
+        if (extras?.getBoolean(OWN) == true) return if (force) tr("已经在历史中", "Already in the history") else null
+        if (extras?.getBoolean(SENSITIVE) == true) return tr("已跳过敏感内容（如密码）", "Skipped sensitive content (like a password)")
+        if (clip.itemCount == 0) return if (force) tr("剪贴板是空的", "The clipboard is empty") else null
         val item = clip.getItemAt(0)
         return try {
             val uri = item.uri
             if (uri != null && (desc.hasMimeType("image/*") || ctx.contentResolver.getType(uri)?.startsWith("image/") == true)) {
-                val png = readImageAsPng(ctx, uri) ?: return "无法读取图片"
-                if (Native.addImage(png, null)) "已保存图片" else "图片太大，未保存"
+                val png = readImageAsPng(ctx, uri) ?: return tr("无法读取图片", "Cannot read the image")
+                if (Native.addImage(png, null)) tr("已保存图片", "Image saved") else tr("图片太大，未保存", "Image too large, not saved")
             } else {
                 val text = item.text?.toString() ?: item.coerceToText(ctx)?.toString().orEmpty()
-                if (Native.addText(text, null)) "已保存到 copym" else if (force) "没有可保存的文字" else null
+                if (Native.addText(text, null)) tr("已保存到 copym", "Saved to copym") else if (force) tr("没有可保存的文字", "No text to save") else null
             }
         } catch (e: Exception) {
-            "保存失败：${e.message}"
+            tr("保存失败：${e.message}", "Save failed: ${e.message}")
         }
     }
 
     fun saveText(text: String): String =
-        try { if (Native.addText(text, null)) "已保存到 copym" else "没有可保存的文字" } catch (e: Exception) { "保存失败：${e.message}" }
+        try { if (Native.addText(text, null)) tr("已保存到 copym", "Saved to copym") else tr("没有可保存的文字", "No text to save") } catch (e: Exception) { tr("保存失败：${e.message}", "Save failed: ${e.message}") }
 
     fun saveImage(ctx: Context, uri: Uri): String = try {
         val png = readImageAsPng(ctx, uri)
         when {
-            png == null -> "无法读取图片"
-            Native.addImage(png, null) -> "已保存图片"
-            else -> "图片太大，未保存"
+            png == null -> tr("无法读取图片", "Cannot read the image")
+            Native.addImage(png, null) -> tr("已保存图片", "Image saved")
+            else -> tr("图片太大，未保存", "Image too large, not saved")
         }
     } catch (e: Exception) {
-        "保存失败：${e.message}"
+        tr("保存失败：${e.message}", "Save failed: ${e.message}")
     }
 
     /** Decode any image the system understands and re-encode as PNG. */
@@ -165,6 +178,25 @@ object Clip {
         cm.setPrimaryClip(clip)
         Native.touch(item.id)
         return true
+    }
+
+    /**
+     * Put a text on the clipboard. [record]: also add it to the history (a
+     * merged text); otherwise it stays out (a filled-in snippet).
+     */
+    fun copyText(ctx: Context, text: String, record: Boolean): Boolean {
+        val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return false
+        if (record) Native.addText(text, null)
+        val clip = ClipData.newPlainText("copym", text)
+        clip.description.extras = PersistableBundle().apply { putBoolean(OWN, true) }
+        cm.setPrimaryClip(clip)
+        return true
+    }
+
+    /** The text on the clipboard now (for `{{clipboard}}`). */
+    fun currentText(ctx: Context): String {
+        val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return ""
+        return runCatching { cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString() }.getOrNull() ?: ""
     }
 
     fun share(ctx: Context, item: Item) {

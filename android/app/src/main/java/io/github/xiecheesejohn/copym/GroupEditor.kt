@@ -67,16 +67,16 @@ fun GroupEditor(initial: Groups, startAt: Int?, onSave: (Groups) -> String?, onD
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text(if (editing == null) "管理分组" else "编辑分组") },
+                    title = { Text(if (editing == null) tr("管理分组", "Manage groups") else tr("编辑分组", "Edit group")) },
                     navigationIcon = {
                         if (editing == null) {
-                            IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭") }
+                            IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, tr("关闭", "Close")) }
                         } else {
-                            IconButton(onClick = { editing = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
+                            IconButton(onClick = { editing = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("返回", "Back")) }
                         }
                     },
                     actions = {
-                        TextButton(onClick = { error = onSave(draft) }) { Text("保存") }
+                        TextButton(onClick = { error = onSave(draft) }) { Text(tr("保存", "Save")) }
                     },
                 )
             },
@@ -109,7 +109,7 @@ private fun GroupList(groups: Groups, onEdit: (Int) -> Unit, onChange: (Groups) 
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Text(
-                "分组按顺序显示在顶部（外接键盘时对应 Ctrl+1…9）。一个条目可以同时属于多个分组。",
+                tr("分组按顺序显示在顶部（外接键盘时对应 Ctrl+1…9）。一个条目可以同时属于多个分组。", "Groups are shown at the top in this order (Ctrl+1…9 with a keyboard). An item can be in several groups."),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(16.dp),
@@ -122,7 +122,7 @@ private fun GroupList(groups: Groups, onEdit: (Int) -> Unit, onChange: (Groups) 
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        g.name + if (groups.default == g.name) "  · 默认" else "",
+                        g.name + if (groups.default == g.name) tr("  · 默认", "  · default") else "",
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
@@ -133,13 +133,13 @@ private fun GroupList(groups: Groups, onEdit: (Int) -> Unit, onChange: (Groups) 
                     )
                 }
                 IconButton(enabled = i > 0, onClick = { onChange(groups.copy(list = groups.list.swap(i, i - 1))) }) {
-                    Icon(Icons.Default.KeyboardArrowUp, "上移")
+                    Icon(Icons.Default.KeyboardArrowUp, tr("上移", "Move up"))
                 }
                 IconButton(enabled = i < groups.list.size - 1, onClick = { onChange(groups.copy(list = groups.list.swap(i, i + 1))) }) {
-                    Icon(Icons.Default.KeyboardArrowDown, "下移")
+                    Icon(Icons.Default.KeyboardArrowDown, tr("下移", "Move down"))
                 }
                 IconButton(enabled = groups.list.size > 1, onClick = { onChange(groups.copy(list = groups.list.filterIndexed { j, _ -> j != i })) }) {
-                    Icon(Icons.Default.Delete, "删除")
+                    Icon(Icons.Default.Delete, tr("删除", "Delete"))
                 }
             }
             HorizontalDivider()
@@ -147,15 +147,15 @@ private fun GroupList(groups: Groups, onEdit: (Int) -> Unit, onChange: (Groups) 
         item {
             Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = {
-                    val g = groups.copy(list = groups.list + GroupDef(name = "分组 ${groups.list.size + 1}"))
+                    val g = groups.copy(list = groups.list + GroupDef(name = tr("分组 ${groups.list.size + 1}", "Group ${groups.list.size + 1}")))
                     onChange(g)
                     onEdit(g.list.size - 1)
                 }) {
                     Icon(Icons.Default.Add, null)
                     Spacer(Modifier.width(6.dp))
-                    Text("新建分组")
+                    Text(tr("新建分组", "New group"))
                 }
-                TextButton(onClick = { onChange(DEFAULT_GROUPS) }) { Text("恢复默认") }
+                TextButton(onClick = { onChange(DEFAULT_GROUPS) }) { Text(tr("恢复默认", "Restore defaults")) }
             }
         }
     }
@@ -179,20 +179,20 @@ private fun GroupForm(groups: Groups, index: Int, onChange: (Groups) -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedTextField(value = g.name, onValueChange = { update(g.copy(name = it)) }, label = { Text("名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        Text("内容类型", style = MaterialTheme.typography.labelLarge)
+        OutlinedTextField(value = g.name, onValueChange = { update(g.copy(name = it)) }, label = { Text(tr("名称", "Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Text(tr("内容类型", "Content type"), style = MaterialTheme.typography.labelLarge)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for ((v, l) in listOf("" to "全部", "text" to "文本", "image" to "图片")) {
+            for ((v, l) in listOf("" to tr("全部", "All"), "text" to tr("文本", "Text"), "image" to tr("图片", "Image"))) {
                 FilterChip(selected = g.kind == v, onClick = { update(g.copy(kind = v)) }, label = { Text(l) })
             }
         }
-        SwitchRow("只包含固定的条目", g.pinned) { update(g.copy(pinned = it)) }
-        SwitchRow("“其他”分组：不属于任何带规则分组的条目", g.rest) { update(g.copy(rest = it)) }
+        SwitchRow(tr("只包含固定的条目", "Only pinned items"), g.pinned) { update(g.copy(pinned = it)) }
+        SwitchRow(tr("“其他”分组：不属于任何带规则分组的条目", "“Other” group: items in no group with rules"), g.rest) { update(g.copy(rest = it)) }
         OutlinedTextField(
             value = patterns,
             onValueChange = { patterns = it; update(g.copy(patterns = lines(it))) },
-            label = { Text("内容正则（每行一条，匹配任意一条）") },
-            placeholder = { Text("例：(验证码|code)\\D{0,12}\\d{4,8}") },
+            label = { Text(tr("内容正则（每行一条，匹配任意一条）", "Content regexes (one per line, any may match)")) },
+            placeholder = { Text(tr("例：(验证码|code)\\D{0,12}\\d{4,8}", "e.g. (code|otp)\\D{0,12}\\d{4,8}")) },
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
             minLines = 2,
             modifier = Modifier.fillMaxWidth(),
@@ -200,27 +200,27 @@ private fun GroupForm(groups: Groups, index: Int, onChange: (Groups) -> Unit) {
         OutlinedTextField(
             value = apps,
             onValueChange = { apps = it; update(g.copy(apps = lines(it))) },
-            label = { Text("来源正则（同步设备名或电脑上的来源应用）") },
-            placeholder = { Text("例：(?i)macbook|fedora") },
+            label = { Text(tr("来源正则（同步设备名或电脑上的来源应用）", "Source regexes (synced device name or source app on a computer)")) },
+            placeholder = { Text(tr("例：(?i)macbook|fedora", "e.g. (?i)macbook|fedora")) },
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
             minLines = 1,
             modifier = Modifier.fillMaxWidth(),
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = groups.default == g.name, onCheckedChange = { if (it) update(g, default = g.name) })
-            Text("打开 App 时默认显示这个分组")
+            Text(tr("打开 App 时默认显示这个分组", "Show this group when the app opens"))
         }
         Text(
             when (count) {
                 null -> ""
-                -1 -> "正则表达式无效"
-                else -> "当前历史中有 $count 条属于这个分组"
+                -1 -> tr("正则表达式无效", "Invalid regular expression")
+                else -> tr("当前历史中有 $count 条属于这个分组", "$count items in the history are in this group")
             },
             color = if (count == -1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
             style = MaterialTheme.typography.bodyMedium,
         )
         Text(
-            "正则开头加 (?i) 忽略大小写。规则与电脑版相同，可以把电脑上 groups.toml 里的规则直接抄过来。",
+            tr("正则开头加 (?i) 忽略大小写。规则与电脑版相同，可以把电脑上 groups.toml 里的规则直接抄过来。", "Start a regex with (?i) to ignore case. The rules are the same as on the computer: you can copy them from groups.toml."),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -239,25 +239,25 @@ private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
 private fun describe(g: GroupDef): String {
     val parts = mutableListOf<String>()
     when (g.kind) {
-        "text" -> parts += "文本"
-        "image" -> parts += "图片"
+        "text" -> parts += tr("文本", "Text")
+        "image" -> parts += tr("图片", "Image")
     }
-    if (g.pinned) parts += "固定"
-    if (g.rest) parts += "其他"
-    if (g.patterns.isNotEmpty()) parts += "内容：" + g.patterns.joinToString(" | ")
-    if (g.apps.isNotEmpty()) parts += "来源：" + g.apps.joinToString(" | ")
-    return parts.joinToString(" · ").ifEmpty { "全部条目" }
+    if (g.pinned) parts += tr("固定", "Pin")
+    if (g.rest) parts += tr("其他", "Other")
+    if (g.patterns.isNotEmpty()) parts += tr("内容：", "content: ") + g.patterns.joinToString(" | ")
+    if (g.apps.isNotEmpty()) parts += tr("来源：", "source: ") + g.apps.joinToString(" | ")
+    return parts.joinToString(" · ").ifEmpty { tr("全部条目", "All items") }
 }
 
 private fun <T> List<T>.swap(a: Int, b: Int): List<T> = toMutableList().also { val t = it[a]; it[a] = it[b]; it[b] = t }
 
 private val DEFAULT_GROUPS = Groups(
-    default = "全部",
+    default = tr("全部", "All"),
     list = listOf(
-        GroupDef("全部"),
-        GroupDef("文本", kind = "text"),
-        GroupDef("图片", kind = "image"),
-        GroupDef("链接", patterns = listOf("(?i)^\\s*(https?|ftp)://\\S+\\s*$")),
-        GroupDef("固定", pinned = true),
+        GroupDef(tr("全部", "All")),
+        GroupDef(tr("文本", "Text"), kind = "text"),
+        GroupDef(tr("图片", "Image"), kind = "image"),
+        GroupDef(tr("链接", "Links"), patterns = listOf("(?i)^\\s*(https?|ftp)://\\S+\\s*$")),
+        GroupDef(tr("固定", "Pin"), pinned = true),
     ),
 )

@@ -8,6 +8,7 @@ struct MockHost {
     items: Mutex<HashMap<u64, SyncItem>>,
     tombs: Mutex<Vec<(u64, i64)>>,
     from: Mutex<Vec<String>>,
+    notes: Mutex<HashMap<u64, (String, i64)>>,
 }
 
 impl Host for MockHost {
@@ -42,6 +43,22 @@ impl Host for MockHost {
             self.tombs.lock().unwrap().push((*h, *at));
         }
     }
+    fn notes(&self) -> Vec<(u64, String, i64)> {
+        let items = self.items.lock().unwrap();
+        self.notes.lock().unwrap().iter().filter(|(h, _)| items.contains_key(h)).map(|(h, (n, at))| (*h, n.clone(), *at)).collect()
+    }
+    fn note_of(&self, hash: u64) -> Option<(String, i64)> {
+        self.notes.lock().unwrap().get(&hash).cloned()
+    }
+    fn receive_notes(&self, notes: &[(u64, String, i64)]) {
+        let items = self.items.lock().unwrap();
+        let mut mine = self.notes.lock().unwrap();
+        for (h, n, at) in notes {
+            if items.contains_key(h) && mine.get(h).is_none_or(|(_, a)| a < at) {
+                mine.insert(*h, (n.clone(), *at));
+            }
+        }
+    }
 }
 
 fn text(hash: u64, s: &str) -> SyncItem {
@@ -70,6 +87,7 @@ fn loopback(port: u16) -> SocketAddr {
 fn pair_sync_push_delete() {
     let ha = Arc::new(MockHost::default());
     ha.items.lock().unwrap().insert(1, text(1, "old item on A"));
+    ha.notes.lock().unwrap().insert(1, ("note on A".into(), 10));
     let a = engine("A", vec![], ha.clone());
     let hb = Arc::new(MockHost::default());
     let b = engine("B", vec![loopback(a.status().port)], hb.clone());
@@ -86,6 +104,13 @@ fn pair_sync_push_delete() {
     wait("connected", || a.status().peers.len() == 1 && b.status().peers.len() == 1);
     wait("catch-up", || hb.items.lock().unwrap().contains_key(&1));
     assert_eq!(hb.from.lock().unwrap()[0], "A");
+    // the note follows the item it belongs to
+    wait("note catch-up", || hb.notes.lock().unwrap().get(&1).is_some_and(|(n, _)| n == "note on A"));
+    // a live change; an older one loses
+    hb.notes.lock().unwrap().insert(1, ("edited on B".into(), 20));
+    b.broadcast_notes(vec![(1, "edited on B".into(), 20)]);
+    wait("note push", || ha.notes.lock().unwrap().get(&1).is_some_and(|(n, _)| n == "edited on B"));
+    a.broadcast_notes(vec![(1, "stale".into(), 15)]);
 
     // Live push in both directions, including a large (multi-frame) item
     a.broadcast_item(text(2, "live from A"));
@@ -94,6 +119,7 @@ fn pair_sync_push_delete() {
     b.broadcast_item(big.clone());
     wait("push A->B", || hb.items.lock().unwrap().contains_key(&2));
     wait("push B->A", || ha.items.lock().unwrap().get(&3) == Some(&big));
+    assert_eq!(hb.notes.lock().unwrap()[&1].0, "edited on B");
 
     // Delete propagates
     hb.items.lock().unwrap().remove(&2);
@@ -133,4 +159,17 @@ fn outsider_cannot_connect() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(a.status().peers.is_empty() && e.status().peers.is_empty());
     assert!(he.items.lock().unwrap().is_empty());
+}
+
+#[test]
+fn hello_features_are_invisible_to_old_peers() {
+    let mut bytes = postcard::to_stdvec(&Msg::Hello { device_id: [7; 16], name: "new".into(), proto: PROTO_VERSION }).unwrap();
+    bytes.extend(postcard::to_stdvec(&protocol::FEATURES).unwrap());
+    // what v0.2.6 does: plain from_bytes, trailing bytes ignored
+    let Msg::Hello { name, proto, .. } = postcard::from_bytes::<Msg>(&bytes).unwrap() else { panic!() };
+    assert_eq!((name.as_str(), proto), ("new", PROTO_VERSION));
+    // and an old hello carries no features
+    let old = postcard::to_stdvec(&Msg::Hello { device_id: [7; 16], name: "old".into(), proto: PROTO_VERSION }).unwrap();
+    let (_, rest) = postcard::take_from_bytes::<Msg>(&old).unwrap();
+    assert_eq!(postcard::from_bytes::<u32>(rest).unwrap_or(0), 0);
 }
