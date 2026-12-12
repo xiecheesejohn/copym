@@ -67,6 +67,7 @@ pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_open<'l>(
     device_name: JString<'l>,
     peers: JString<'l>,
     qingjian_lan: jboolean,
+    qingjian_send: jboolean,
 ) {
     guard(&mut env, (), |env| {
         if APP.get().is_some() {
@@ -77,7 +78,7 @@ pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_open<'l>(
         let dir = get_string(env, &data_dir)?;
         let name = get_string(env, &device_name)?;
         let peers = get_string(env, &peers)?;
-        let a = App::open(&dir, &name, app::SYNC_PORT, &peers, true, qingjian::LISTEN_PORT, qingjian_lan == JNI_TRUE)?;
+        let a = App::open(&dir, &name, app::SYNC_PORT, &peers, true, qingjian::LISTEN_PORT, qingjian_lan == JNI_TRUE, qingjian_send == JNI_TRUE)?;
         let _ = APP.set(a);
         Ok(())
     })
@@ -234,7 +235,13 @@ pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianUnpair<
 /// Restart the Qingjian link: open to the LAN or loopback only.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianSetLan<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, lan: jboolean) {
-    guard(&mut env, (), |_| app()?.start_qingjian(lan == JNI_TRUE))
+    guard(&mut env, (), |_| app()?.qingjian_set_lan(lan == JNI_TRUE))
+}
+
+/// Restart the Qingjian link: offer copym's items to Qingjian or not.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_xiecheesejohn_copym_Native_qingjianSetSend<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, send: jboolean) {
+    guard(&mut env, (), |_| app()?.qingjian_set_send(send == JNI_TRUE))
 }
 
 #[unsafe(no_mangle)]

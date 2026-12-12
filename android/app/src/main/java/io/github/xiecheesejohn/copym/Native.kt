@@ -10,8 +10,9 @@ object Native {
         System.loadLibrary("copym_android")
     }
 
-    /** `qingjianLan`: the Qingjian link listens on the LAN, not only on loopback. */
-    @JvmStatic external fun open(dataDir: String, deviceName: String, peers: String, qingjianLan: Boolean)
+    /** `qingjianLan`: the Qingjian link listens on the LAN, not only on loopback;
+     *  `qingjianSend`: copym's items go to Qingjian too. */
+    @JvmStatic external fun open(dataDir: String, deviceName: String, peers: String, qingjianLan: Boolean, qingjianSend: Boolean)
     @JvmStatic external fun version(): Long
     @JvmStatic external fun list(query: String, regex: Boolean, filter: Int, limit: Int): String
     @JvmStatic external fun text(id: Long): String?
@@ -45,6 +46,8 @@ object Native {
     @JvmStatic external fun qingjianSync()
     /** Restart the Qingjian link, open to the LAN or loopback only. */
     @JvmStatic external fun qingjianSetLan(lan: Boolean)
+    /** Offer copym's items to Qingjian or not (restarts the link). */
+    @JvmStatic external fun qingjianSetSend(send: Boolean)
     /** A code for another Qingjian device to enter (LAN mode); valid for 2 minutes. */
     @JvmStatic external fun qingjianBeginPairing(): String
     @JvmStatic external fun qingjianCancelPairing()

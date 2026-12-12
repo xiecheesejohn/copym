@@ -37,8 +37,18 @@ const RECOPY_WINDOW_SECS: i64 = 3600;
 
 /// Where received items go.
 pub trait Sink: Send + Sync + 'static {
-    /// An item Qingjian saw on the clipboard; `at`: Unix seconds.
-    fn receive(&self, content: Content, at: i64) -> Result<(), String>;
+    /// An item Qingjian saw on the clipboard; `at`: Unix seconds. Returns
+    /// the item's time in copym afterwards (`None` = not kept: filtered out,
+    /// or deleted here after it was copied).
+    fn receive(&self, content: Content, at: i64) -> Result<Option<i64>, String>;
+    /// Recent items to offer Qingjian, newest first: (hash, created).
+    fn inventory(&self, _limit: usize) -> Vec<(u64, i64)> {
+        Vec::new()
+    }
+    /// An item's content by hash.
+    fn content(&self, _hash: u64) -> Option<Content> {
+        None
+    }
     /// Pairing or connection state changed (redraw).
     fn changed(&self) {}
 }
@@ -54,7 +64,12 @@ pub struct Options {
     pub own_discovery: bool,
     pub max_text_bytes: usize,
     pub max_image_bytes: usize,
+    /// Also offer copym's recent items ([`Sink::inventory`]) to Qingjian.
+    pub send: bool,
 }
+
+/// Recent items offered to Qingjian.
+const OFFER_ITEMS: usize = 100;
 
 /// What the settings show; camelCase JSON for the Android app.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -71,6 +86,10 @@ pub struct Status {
     pub last_received: Option<i64>,
     /// Items received since start.
     pub received: u64,
+    /// copym's items are offered to Qingjian too.
+    pub send: bool,
+    /// Items Qingjian fetched from copym since start.
+    pub sent: u64,
     /// `ip:port` other devices can enter by hand ("手动输入地址"); LAN mode only.
     pub lan_address: Option<String>,
     pub peers: Vec<PeerInfo>,
@@ -103,6 +122,7 @@ pub struct Qingjian {
     service: SyncService,
     state: Arc<Mutex<State>>,
     lan: bool,
+    send: bool,
 }
 
 #[derive(Default)]
@@ -113,6 +133,7 @@ struct State {
     paired_name: Option<String>,
     last_received: Option<i64>,
     received: u64,
+    sent: u64,
 }
 
 impl Qingjian {
@@ -122,7 +143,16 @@ impl Qingjian {
         let state = Arc::new(Mutex::new(State { pairing: "idle", ..Default::default() }));
         let (events, inbox) = channel();
         let lan = !opts.listen.ip().is_loopback();
-        let replica = CopymReplica { sink: sink.clone(), state: state.clone(), ledger, max_text: opts.max_text_bytes, max_image: opts.max_image_bytes };
+        let replica = CopymReplica {
+            sink: sink.clone(),
+            state: state.clone(),
+            ledger: Mutex::new(ledger),
+            ids: Mutex::new(HashMap::new()),
+            max_text: opts.max_text_bytes,
+            max_image: opts.max_image_bytes,
+            send: opts.send,
+        };
+        let send = opts.send;
         let service = SyncService::start(
             SyncOptions {
                 directory: opts.dir,
@@ -137,7 +167,7 @@ impl Qingjian {
         )
         .map_err(|e| e.to_string())?;
         spawn_events(inbox, state.clone(), sink);
-        Ok(Qingjian { service, state, lan })
+        Ok(Qingjian { service, state, lan, send })
     }
 
     pub fn device_id(&self) -> String {
@@ -204,6 +234,13 @@ impl Qingjian {
         self.service.unpair(device_id).map_err(|e| e.to_string())
     }
 
+    /// copym has a new item: offer it now (when sending).
+    pub fn local_changed(&self) {
+        if self.send {
+            self.service.notify_changed();
+        }
+    }
+
     /// Fetch what Qingjian has now (it also pushes by itself).
     pub fn sync_now(&self) {
         self.service.notify_changed();
@@ -246,6 +283,8 @@ impl Qingjian {
             paired_name: st.paired_name.clone(),
             last_received: st.last_received,
             received: st.received,
+            send: self.send,
+            sent: st.sent,
             lan_address: self.lan.then(|| local_ip().map(|ip| SocketAddr::new(ip, self.port()).to_string())).flatten(),
             peers,
             nearby,
@@ -265,15 +304,28 @@ pub fn local_ip() -> Option<IpAddr> {
     Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
+/// What [`store_received`] did.
+pub struct Received {
+    /// A new item, or one moved to the top: (id, created).
+    pub stored: Option<(u64, i64)>,
+    /// The item's time in copym now (`None` = deleted here since).
+    pub created: Option<i64>,
+}
+
 /// Store a received item: a new one keeps its time; one we have already
-/// moves to the top when it was copied again recently. Returns the id and
-/// time it got, or `None` when nothing changed (or it was deleted here after
-/// it was copied).
-pub fn store_received(store: &mut Store, content: &Content, at: i64, source: Option<String>) -> Result<Option<(u64, i64)>, String> {
+/// moves to the top when it was copied again recently.
+pub fn store_received(store: &mut Store, content: &Content, at: i64, source: Option<String>) -> Result<Received, String> {
     Ok(match store.get_by_hash(content.hash())? {
-        None => store.insert_synced(content.clone(), source, at)?.map(|id| (id, at)),
-        Some((_, have)) if at > have && at >= now_secs() - RECOPY_WINDOW_SECS => Some((store.insert(content.clone(), source)?, now_secs())),
-        Some(_) => None,
+        None => {
+            let stored = store.insert_synced(content.clone(), source, at)?.map(|id| (id, copym_core::store::id_created(id)));
+            Received { stored, created: stored.map(|s| s.1) }
+        }
+        Some((_, have)) if at > have && at >= now_secs() - RECOPY_WINDOW_SECS => {
+            let id = store.insert(content.clone(), source)?;
+            let created = copym_core::store::id_created(id);
+            Received { stored: Some((id, created)), created: Some(created) }
+        }
+        Some((_, have)) => Received { stored: None, created: Some(have) },
     })
 }
 
@@ -309,34 +361,110 @@ fn spawn_events(inbox: Receiver<SyncEvent>, state: Arc<Mutex<State>>, sink: Arc<
 struct CopymReplica {
     sink: Arc<dyn Sink>,
     state: Arc<Mutex<State>>,
-    ledger: Ledger,
+    ledger: Mutex<Ledger>,
+    /// Qingjian ids of copym items (a SHA-256 of the content), by hash.
+    ids: Mutex<HashMap<u64, String>>,
     max_text: usize,
     max_image: usize,
+    send: bool,
+}
+
+impl CopymReplica {
+    /// The Qingjian id of a copym item; `None` when it can't be offered.
+    fn id_of(&self, hash: u64) -> Option<String> {
+        if let Some(id) = self.ids.lock().unwrap().get(&hash) {
+            return Some(id.clone());
+        }
+        let record = from_content(self.sink.content(hash)?, 0, self.max_text, self.max_image)?;
+        let id = record.stamp.id;
+        let mut ids = self.ids.lock().unwrap();
+        if ids.len() > 4 * OFFER_ITEMS {
+            ids.clear();
+        }
+        ids.insert(hash, id.clone());
+        Some(id)
+    }
 }
 
 impl Replica for CopymReplica {
+    /// copym's recent items as they are; everything else exchanged before is
+    /// "forgotten": Qingjian keeps it, deletes nothing because of copym, and
+    /// does not send it again (unless it is copied again there).
     fn stamps(&self) -> Result<Vec<Stamp>, SyncError> {
-        // all "forgotten": Qingjian neither asks for them nor deletes them,
-        // and we don't ask for them again
-        Ok(self.ledger.stamps.values().map(|s| Stamp { forgotten: true, ..s.clone() }).collect())
+        let mut live: HashMap<String, Stamp> = HashMap::new();
+        if self.send {
+            for (hash, created) in self.sink.inventory(OFFER_ITEMS) {
+                let known = {
+                    let ledger = self.ledger.lock().unwrap();
+                    ledger.by_hash.get(&hash).and_then(|id| ledger.entries.get(id)).cloned()
+                };
+                let (id, at) = match known {
+                    // came from Qingjian in another format: never offered back
+                    Some(e) if e.converted => continue,
+                    Some(e) => (e.stamp.id.clone(), local_at(&e, created)),
+                    None => match self.id_of(hash) {
+                        Some(id) => (id, created * 1000),
+                        None => continue,
+                    },
+                };
+                live.insert(id.clone(), Stamp { id, at, deleted: false, forgotten: false });
+            }
+        }
+        let ledger = self.ledger.lock().unwrap();
+        let mut out: Vec<Stamp> = ledger
+            .entries
+            .values()
+            .filter(|e| !live.contains_key(&e.stamp.id))
+            .map(|e| Stamp { forgotten: true, deleted: false, ..e.stamp.clone() })
+            .collect();
+        out.extend(live.into_values());
+        Ok(out)
     }
 
-    fn record(&self, _id: &str) -> Result<Option<Record>, SyncError> {
-        Ok(None) // we never offer anything (see stamps)
+    fn record(&self, id: &str) -> Result<Option<Record>, SyncError> {
+        if !self.send {
+            return Ok(None);
+        }
+        let found = self.sink.inventory(OFFER_ITEMS).into_iter().find(|(hash, _)| self.id_of(*hash).as_deref() == Some(id));
+        let Some((hash, created)) = found else { return Ok(None) };
+        let Some(content) = self.sink.content(hash) else { return Ok(None) };
+        let mut ledger = self.ledger.lock().unwrap();
+        let at = ledger.entries.get(id).map_or(created * 1000, |e| local_at(e, created));
+        let Some(record) = from_content(content, at, self.max_text, self.max_image) else { return Ok(None) };
+        if record.stamp.id != id {
+            return Ok(None);
+        }
+        // remembered, so it is not taken back after it is deleted here
+        ledger.put(Entry { stamp: record.stamp.clone(), hash: Some(hash), local: Some(created), converted: false }).map_err(|e| SyncError::Storage(e.to_string()))?;
+        self.state.lock().unwrap().sent += 1;
+        Ok(Some(record))
     }
 
     fn apply(&mut self, record: Record) -> Result<(), SyncError> {
         let stamp = record.stamp.clone();
+        let mut entry = Entry { stamp: stamp.clone(), hash: None, local: None, converted: false };
         if !stamp.deleted {
+            let original = (record.kind == RecordKind::Image).then(|| record.image.clone());
             if let Some(content) = to_content(record, self.max_text, self.max_image) {
-                self.sink.receive(content, stamp.at.div_euclid(1000)).map_err(SyncError::Storage)?;
+                entry.hash = Some(content.hash());
+                entry.converted = matches!((&content, original), (Content::Image { png, .. }, Some(o)) if *png != o);
+                entry.local = self.sink.receive(content, stamp.at.div_euclid(1000)).map_err(SyncError::Storage)?;
                 let mut st = self.state.lock().unwrap();
                 st.received += 1;
                 st.last_received = Some(now_secs());
             }
+        } else if let Some(old) = self.ledger.lock().unwrap().entries.get(&stamp.id) {
+            // a deletion in Qingjian deletes nothing here; keep what we know
+            entry = Entry { stamp: Stamp { deleted: false, ..stamp }, ..old.clone() };
         }
-        self.ledger.put(stamp).map_err(|e| SyncError::Storage(e.to_string()))
+        self.ledger.lock().unwrap().put(entry).map_err(|e| SyncError::Storage(e.to_string()))
     }
+}
+
+/// The time to report for an item exchanged before: Qingjian's (in ms) while
+/// copym's is unchanged, copym's once it was copied again here.
+fn local_at(e: &Entry, created: i64) -> i64 {
+    if e.local == Some(created) { e.stamp.at } else { (created * 1000).max(e.stamp.at) }
 }
 
 /// A Qingjian record as copym content: texts as they are, images as PNG.
@@ -354,6 +482,14 @@ fn to_content(record: Record, max_text: usize, max_image: usize) -> Option<Conte
     }
 }
 
+/// copym content as a Qingjian record (`at`: Unix ms).
+fn from_content(content: Content, at: i64, max_text: usize, max_image: usize) -> Option<Record> {
+    match content {
+        Content::Text(t) => (!t.trim().is_empty() && t.len() <= max_text).then(|| Record::text(t, at)),
+        Content::Image { png, .. } => (png.len() <= max_image).then(|| Record::image(png, "png".into(), at)),
+    }
+}
+
 /// Qingjian sends images as they were copied (PNG, JPEG, WebP, …).
 fn to_png(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -365,41 +501,67 @@ fn to_png(bytes: Vec<u8>) -> Option<Vec<u8>> {
 
 // ----------------------------------------------------------------- ledger --
 
-/// Stamps of everything received, so it is not asked for again (also after
-/// it was deleted in copym). Append-only JSON lines, compacted when it grows.
+/// One item exchanged with Qingjian.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Entry {
+    #[serde(flatten)]
+    stamp: Stamp,
+    /// copym's content hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<u64>,
+    /// The item's time in copym then (Unix seconds); when it differs now,
+    /// the item was copied again here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<i64>,
+    /// Stored in another format (a JPEG became a PNG): its id is not ours.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    converted: bool,
+}
+
+/// Everything exchanged with Qingjian, so it is not asked for again (also
+/// after it was deleted in copym). Append-only JSON lines, compacted when
+/// it grows.
 struct Ledger {
     path: PathBuf,
-    stamps: HashMap<String, Stamp>,
+    entries: HashMap<String, Entry>,
+    by_hash: HashMap<u64, String>,
     lines: usize,
 }
 
 impl Ledger {
     fn open(path: PathBuf) -> Self {
-        let mut stamps = HashMap::new();
-        let mut lines = 0;
-        if let Ok(f) = std::fs::File::open(&path) {
+        let mut ledger = Ledger { path, entries: HashMap::new(), by_hash: HashMap::new(), lines: 0 };
+        if let Ok(f) = std::fs::File::open(&ledger.path) {
             for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                if let Ok(s) = serde_json::from_str::<Stamp>(&line) {
-                    stamps.insert(s.id.clone(), s);
-                    lines += 1;
+                if let Ok(e) = serde_json::from_str::<Entry>(&line) {
+                    ledger.insert(e);
+                    ledger.lines += 1;
                 }
             }
         }
-        let mut ledger = Ledger { path, stamps, lines };
-        if ledger.lines > ledger.stamps.len() * 2 + 100 {
+        if ledger.lines > ledger.entries.len() * 2 + 100 {
             let _ = ledger.compact();
         }
         ledger
     }
 
-    fn put(&mut self, stamp: Stamp) -> std::io::Result<()> {
-        let line = serde_json::to_string(&stamp)?;
-        self.stamps.insert(stamp.id.clone(), stamp);
-        if self.stamps.len() > MAX_STAMPS {
-            let mut ats: Vec<i64> = self.stamps.values().map(|s| s.at).collect();
+    fn insert(&mut self, e: Entry) {
+        if let Some(h) = e.hash {
+            self.by_hash.insert(h, e.stamp.id.clone());
+        }
+        self.entries.insert(e.stamp.id.clone(), e);
+    }
+
+    fn put(&mut self, entry: Entry) -> std::io::Result<()> {
+        let line = serde_json::to_string(&entry)?;
+        self.insert(entry);
+        if self.entries.len() > MAX_STAMPS {
+            let mut ats: Vec<i64> = self.entries.values().map(|e| e.stamp.at).collect();
             ats.sort_unstable();
             let cut = ats[ats.len() - MAX_STAMPS];
-            self.stamps.retain(|_, s| s.at >= cut);
+            self.entries.retain(|_, e| e.stamp.at >= cut);
+            let entries = &self.entries;
+            self.by_hash.retain(|_, id| entries.contains_key(id));
             return self.compact();
         }
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
@@ -411,13 +573,13 @@ impl Ledger {
     fn compact(&mut self) -> std::io::Result<()> {
         let tmp = self.path.with_extension("jsonl.tmp");
         let mut out = String::new();
-        for s in self.stamps.values() {
-            out.push_str(&serde_json::to_string(s)?);
+        for e in self.entries.values() {
+            out.push_str(&serde_json::to_string(e)?);
             out.push('\n');
         }
         std::fs::write(&tmp, out)?;
         std::fs::rename(&tmp, &self.path)?;
-        self.lines = self.stamps.len();
+        self.lines = self.entries.len();
         Ok(())
     }
 }
@@ -468,8 +630,14 @@ mod tests {
     struct StoreSink(Mutex<Store>);
 
     impl Sink for StoreSink {
-        fn receive(&self, content: Content, at: i64) -> Result<(), String> {
-            store_received(&mut self.0.lock().unwrap(), &content, at, Some("青简".into())).map(|_| ())
+        fn receive(&self, content: Content, at: i64) -> Result<Option<i64>, String> {
+            store_received(&mut self.0.lock().unwrap(), &content, at, Some("青简".into())).map(|r| r.created)
+        }
+        fn inventory(&self, limit: usize) -> Vec<(u64, i64)> {
+            self.0.lock().unwrap().sync_inventory(limit, true, 1 << 20)
+        }
+        fn content(&self, hash: u64) -> Option<Content> {
+            self.0.lock().unwrap().get_by_hash(hash).ok().flatten().map(|(c, _)| c)
         }
     }
 
@@ -504,7 +672,10 @@ mod tests {
             own_discovery: false,
             max_text_bytes: 1 << 20,
             max_image_bytes: 1 << 20,
+            send: true,
         };
+        // already in copym before pairing
+        sink.0.lock().unwrap().insert(Content::Text("copied on the computer".into()), None).unwrap();
         let link = Qingjian::start(opts, sink.clone()).unwrap();
         let st = link.status();
         assert!(st.lan && st.peers.is_empty());
@@ -535,8 +706,36 @@ mod tests {
         add("from yesterday", now_secs() * 1000);
         qj.notify_changed();
         assert!(wait(|| sink.texts().first().map(String::as_str) == Some("from yesterday")), "{:?}", sink.texts());
-        assert_eq!(sink.texts().len(), 2);
+        assert_eq!(sink.texts().len(), 3);
         assert_eq!(link.status().received, 3);
+
+        // two-way: copym's items reach Qingjian, with their time
+        let qj_has = |t: &str| items.0.lock().unwrap().values().any(|r| r.text == t);
+        assert!(wait(|| qj_has("copied on the computer")), "offered at pairing");
+        sink.0.lock().unwrap().insert(Content::Text("new on the computer".into()), None).unwrap();
+        link.local_changed();
+        assert!(wait(|| qj_has("new on the computer")), "pushed right away");
+        assert_eq!(items.0.lock().unwrap().len(), 4, "nothing of Qingjian's comes back twice");
+        assert!(link.status().sent >= 2);
+
+        // deleting in copym deletes nothing in Qingjian, and nothing comes back
+        let id = sink.0.lock().unwrap().list(&Query::All, Filter::All, 50).into_iter().find(|m| m.preview == "on the phone").unwrap().id;
+        sink.0.lock().unwrap().delete(id).unwrap();
+        let id = sink.0.lock().unwrap().list(&Query::All, Filter::All, 50).into_iter().find(|m| m.preview == "new on the computer").unwrap().id;
+        sink.0.lock().unwrap().delete(id).unwrap();
+        link.sync_now();
+        qj.notify_changed();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(items.0.lock().unwrap().len(), 4);
+        assert!(items.0.lock().unwrap().values().all(|r| !r.stamp.deleted));
+        assert!(!sink.texts().iter().any(|t| t == "on the phone" || t == "new on the computer"), "{:?}", sink.texts());
+
+        // the rounds settle: nothing is sent again and again
+        let (got, sent) = (link.status().received, link.status().sent);
+        link.sync_now();
+        qj.notify_changed();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!((link.status().received, link.status().sent), (got, sent));
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -549,13 +748,19 @@ mod tests {
     fn ledger_survives_a_restart() {
         let path = tmp("ledger").with_extension("jsonl");
         let _ = std::fs::remove_file(&path);
+        // a line written by 0.2.7 (a bare stamp)
+        std::fs::write(&path, "{\"id\":\"old\",\"at\":1,\"deleted\":false,\"forgotten\":false}\n").unwrap();
         let mut l = Ledger::open(path.clone());
         for i in 0..5 {
-            l.put(Stamp { id: format!("id{i}"), at: i, deleted: false, forgotten: false }).unwrap();
+            let stamp = Stamp { id: format!("id{i}"), at: i, deleted: false, forgotten: false };
+            l.put(Entry { stamp, hash: Some(i as u64), local: Some(i), converted: false }).unwrap();
         }
-        l.put(Stamp { id: "id0".into(), at: 9, deleted: true, forgotten: false }).unwrap();
+        let stamp = Stamp { id: "id0".into(), at: 9, deleted: false, forgotten: false };
+        l.put(Entry { stamp, hash: Some(0), local: Some(9), converted: true }).unwrap();
         let l = Ledger::open(path);
-        assert_eq!(l.stamps.len(), 5);
-        assert!(l.stamps["id0"].deleted);
+        assert_eq!(l.entries.len(), 6);
+        assert!(l.entries["id0"].converted && l.entries["id0"].stamp.at == 9);
+        assert_eq!(l.by_hash[&3], "id3");
+        assert_eq!(l.entries["old"].hash, None);
     }
 }

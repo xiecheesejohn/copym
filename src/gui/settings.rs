@@ -575,6 +575,9 @@ impl App {
                 row(ui, pal, rows, icons::KEYBOARD, t!("与青简输入法互通", "Qingjian keyboard"), t!("接收青简（如手机上）读到的剪贴板；配对用 :sync", "receive what Qingjian (e.g. on a phone) reads from the clipboard; pair with :sync"), |ui, k| {
                     toggle(ui, pal, &mut d.qingjian_sync, k)
                 });
+                row(ui, pal, rows, icons::ARROW_UP_RIGHT, t!("发送到青简", "send to Qingjian"), t!("copym 的新内容也出现在青简的剪贴板里；删除互不影响", "copym's new items show up in Qingjian's clipboard too; deletions stay on each side"), |ui, k| {
+                    toggle(ui, pal, &mut d.qingjian_send, k)
+                });
                 row(ui, pal, rows, icons::NETWORK, t!("青简端口", "Qingjian port"), t!("青简自己用 53319", "Qingjian itself uses 53319"), |ui, k| number(ui, &mut d.qingjian_port, 1024..=65535, 1.0, "", k));
                 ui.label(RichText::new(t!("同步相关设置重启后生效", "sync settings take effect after a restart")).size(11.0).color(pal.faint));
             }

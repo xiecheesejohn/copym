@@ -104,14 +104,14 @@ hotkey = "Ctrl+Alt+R"   # 在任何地方复制后按它，直接把这条放进
 2. 青简：「剪贴板 › 局域网同步」打开同步，点「手动输入地址」，填 `127.0.0.1:53329`，再填 copym 显示的配对码。
 3. 在 copym 的菜单里打开「后台同步」，copym 常驻后台，复制的内容几秒内就进来。不开的话系统会冻结后台的 copym，内容在下次打开 copym 时补上。
 
-只接收：copym 里的内容不会传给青简，两边删除互不影响。打开「在局域网中公开」后，电脑等其他设备上的青简也能找到 copym 并配对。
+双向互通：copym 里的新内容（比如电脑上复制的）也会出现在青简的剪贴板里，不想要可以关掉「发送到青简」。两边删除互不影响。打开「在局域网中公开」后，电脑等其他设备上的青简也能找到 copym 并配对。
 
-**电脑上的 copym 也能接收青简**（手机上的青简复制的内容直接进电脑的历史，手机上不用装 copym）：
+**电脑上的 copym 也能和青简互通**（手机上的青简复制的内容直接进电脑的历史，电脑上复制的也出现在手机青简的剪贴板里，手机上不用装 copym）：
 1. 设置 › 同步 打开「与青简输入法互通」，重启 copym（或在 config.toml 写 `qingjian_sync = true`）。
 2. 打开同步面板（`:sync`）点「生成配对码」，或运行 `copym qingjian code`。
 3. 手机上的青简：「剪贴板 › 局域网同步 › 附近的设备」点「copym · 电脑名」，输入配对码；找不到时点「手动输入地址」，填 copym 显示的地址。
 
-反过来也行：面板里「附近的青简设备」点「配对」，填对方青简显示的配对码（命令行 `copym qingjian pair 码@IP:端口`）。电脑上监听 53329 端口（`qingjian_port`），防火墙需要放行；同时装了电脑版青简也不冲突（它用 53319）。
+只想接收就在设置里关掉「发送到青简」（`qingjian_send = false`）。也可以由 copym 去配对：面板里「附近的青简设备」点「配对」，填对方青简显示的配对码（命令行 `copym qingjian pair 码@IP:端口`）。电脑上监听 53329 端口（`qingjian_port`），防火墙需要放行；同时装了电脑版青简也不冲突（它用 53319）。
 
 ### 命令行
 
@@ -243,14 +243,14 @@ Android does not let apps read the clipboard in the background, so on the phone:
 2. Qingjian: "Clipboard › LAN sync", turn sync on, tap "Enter address", enter `127.0.0.1:53329`, then the code copym shows.
 3. Turn on "Keep syncing in the background" in copym's menu so copym keeps running and copies arrive within seconds. Without it Android freezes copym in the background and the copies arrive the next time you open copym.
 
-Receive only: nothing in copym goes to Qingjian, and deleting on either side does not delete on the other. With "Visible on the LAN" on, Qingjian on other devices (like a computer) can find and pair with copym too.
+Both ways: new items in copym (like copies from the computer) show up in Qingjian's clipboard too; turn off "Send to Qingjian" if you don't want that. Deleting on one side does not delete on the other. With "Visible on the LAN" on, Qingjian on other devices (like a computer) can find and pair with copym too.
 
-**copym on a computer can receive from Qingjian too** (what Qingjian on the phone copies goes straight into the computer's history; copym need not be on the phone):
+**copym on a computer can share with Qingjian too** (what Qingjian on the phone copies goes straight into the computer's history, and copies on the computer show up in Qingjian's clipboard on the phone; copym need not be on the phone):
 1. Settings › Sync, turn on "Qingjian keyboard" and restart copym (or set `qingjian_sync = true` in config.toml).
 2. In the sync panel (`:sync`) click "show a pairing code", or run `copym qingjian code`.
 3. Qingjian on the phone: "Clipboard › LAN sync › Nearby devices", tap "copym · computer name" and enter the code; if it is not listed, tap "Enter address" and enter the address copym shows.
 
-The other way round works too: under "Qingjian devices nearby" click "pair" and enter the code that Qingjian shows (`copym qingjian pair CODE@IP:PORT` on the command line). copym listens on port 53329 (`qingjian_port`), so allow it through the firewall; Qingjian's desktop app can run alongside (it uses 53319).
+To only receive, turn off "send to Qingjian" in the settings (`qingjian_send = false`). copym can also start the pairing: under "Qingjian devices nearby" click "pair" and enter the code that Qingjian shows (`copym qingjian pair CODE@IP:PORT` on the command line). copym listens on port 53329 (`qingjian_port`), so allow it through the firewall; Qingjian's desktop app can run alongside (it uses 53319).
 
 The Android app is in Chinese only for now.
 

@@ -56,6 +56,8 @@ private class QjStatus(
     val pairedName: String?,
     val lastReceived: Long?,
     val received: Long,
+    val sent: Long,
+    val send: Boolean,
     val peers: List<QjPeer>,
     val lan: Boolean,
     val nearby: List<QjNearby>,
@@ -71,6 +73,8 @@ private fun parseQj(json: String): QjStatus {
         pairedName = o.optString("pairedName").takeIf { !o.isNull("pairedName") && it.isNotEmpty() },
         lastReceived = if (o.isNull("lastReceived")) null else o.optLong("lastReceived"),
         received = o.optLong("received"),
+        sent = o.optLong("sent"),
+        send = o.optBoolean("send"),
         peers = (0 until (peers?.length() ?: 0)).map { i ->
             val p = peers!!.getJSONObject(i)
             QjPeer(
@@ -107,6 +111,7 @@ internal fun QingjianSection(backgroundSync: Boolean) {
     var status by remember { mutableStateOf<QjStatus?>(null) }
     var unpair by remember { mutableStateOf<QjPeer?>(null) }
     var lan by remember { mutableStateOf(Prefs(ctx).qingjianLan) }
+    var send by remember { mutableStateOf(Prefs(ctx).qingjianSend) }
     var shownCode by remember { mutableStateOf<String?>(null) }
     var joining by remember { mutableStateOf<QjNearby?>(null) }
     LaunchedEffect(Unit) {
@@ -184,8 +189,8 @@ internal fun QingjianSection(backgroundSync: Boolean) {
                     TextButton(onClick = { unpair = p }) { Text(tr("解除", "Unpair"), color = MaterialTheme.colorScheme.error) }
                 }
             }
-            if (st.received > 0) {
-                Text(tr("本次运行已收到 ${st.received} 条", "${st.received} received since copym started"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (st.received + st.sent > 0) {
+                Text(tr("本次运行收到 ${st.received} 条，发出 ${st.sent} 条", "Since copym started: ${st.received} received, ${st.sent} sent"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (!qingjianIsKeyboard(ctx)) {
                 Text(tr("青简不是当前输入法：它只有作为输入法时才能在后台读到剪贴板", "Qingjian is not the current keyboard: it can read the clipboard in the background only as the keyboard"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -197,11 +202,27 @@ internal fun QingjianSection(backgroundSync: Boolean) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Text(
-                tr("只接收：copym 里的内容不会传给青简，两边删除互不影响", "Receive only: nothing in copym goes to Qingjian, and deleting on either side does not delete on the other"),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        }
+
+        // two-way: copym's items (e.g. from the computer) show up in Qingjian
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(tr("发送到青简", "Send to Qingjian"))
+                Text(
+                    tr("copym 里的新内容（比如电脑上复制的）也出现在青简的剪贴板里；两边删除互不影响", "New items in copym (like copies from the computer) show up in Qingjian's clipboard too; deleting on one side does not delete on the other"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(checked = send, onCheckedChange = { on ->
+                send = on
+                Prefs(ctx).qingjianSend = on
+                scope.launch(Dispatchers.IO) {
+                    runCatching { Native.qingjianSetSend(on) }.onFailure { e ->
+                        withContext(Dispatchers.Main) { Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show() }
+                    }
+                }
+            })
         }
 
         when (st.pairing) {

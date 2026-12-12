@@ -80,6 +80,8 @@ pub struct Config {
     /// Receive what the Qingjian input method (on a phone, …) copies, through
     /// Qingjian's own LAN sync. Opens a port and announces copym on the LAN.
     pub qingjian_sync: bool,
+    /// Also send copym's recent items to Qingjian (deletions stay on each side).
+    pub qingjian_send: bool,
     /// TCP port for Qingjian (Qingjian itself uses 53319).
     pub qingjian_port: u16,
     /// Format of the file; older files are upgraded once on load (missing = 0).
@@ -139,6 +141,7 @@ impl Default for Config {
             sync_history_items: 200,
             sync_peers: Vec::new(),
             qingjian_sync: false,
+            qingjian_send: true,
             qingjian_port: 53329,
             config_version: CONFIG_VERSION,
         }
@@ -251,6 +254,7 @@ pub const RESTART_KEYS: &[&str] = &[
     "sync_history_items",
     "sync_peers",
     "qingjian_sync",
+    "qingjian_send",
     "qingjian_port",
 ];
 

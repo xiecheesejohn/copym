@@ -13,11 +13,19 @@ use std::sync::{Arc, Weak};
 struct AppSink(Weak<App>);
 
 impl Sink for AppSink {
-    fn receive(&self, content: Content, at: i64) -> Result<(), String> {
+    fn receive(&self, content: Content, at: i64) -> Result<Option<i64>, String> {
         match self.0.upgrade() {
             Some(app) => app.receive_from_qingjian(content, at),
-            None => Ok(()),
+            None => Ok(None),
         }
+    }
+
+    fn inventory(&self, limit: usize) -> Vec<(u64, i64)> {
+        self.0.upgrade().map(|a| a.qingjian_inventory(limit)).unwrap_or_default()
+    }
+
+    fn content(&self, hash: u64) -> Option<Content> {
+        self.0.upgrade()?.content_by_hash(hash)
     }
 
     fn changed(&self) {
@@ -28,8 +36,8 @@ impl Sink for AppSink {
 }
 
 /// `port`: where to listen (0 = any, for tests); `lan`: on all interfaces
-/// instead of loopback only.
-pub fn start(dir: &Path, name: &str, app: Weak<App>, port: u16, lan: bool) -> Result<Qingjian, String> {
+/// instead of loopback only; `send`: offer copym's items to Qingjian too.
+pub fn start(dir: &Path, name: &str, app: Weak<App>, port: u16, lan: bool, send: bool) -> Result<Qingjian, String> {
     let ip = if lan { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V4(Ipv4Addr::LOCALHOST) };
     Qingjian::start(
         Options {
@@ -39,6 +47,7 @@ pub fn start(dir: &Path, name: &str, app: Weak<App>, port: u16, lan: bool) -> Re
             own_discovery: false,
             max_text_bytes: MAX_TEXT_BYTES,
             max_image_bytes: MAX_IMAGE_BYTES,
+            send,
         },
         Arc::new(AppSink(app)),
     )
@@ -119,7 +128,7 @@ mod tests {
         add(Record::text("old copy".into(), now_ms() - 86_400_000));
         let (tx, _rx) = channel();
         let qj = fake_qingjian(&tmp("qj"), items.clone(), tx);
-        let phone = App::open(tmp("copym").to_str().unwrap(), "phone", 0, "", false, 0, false).unwrap();
+        let phone = App::open(tmp("copym").to_str().unwrap(), "phone", 0, "", false, 0, false, true).unwrap();
         let link = phone.qingjian().unwrap();
 
         assert!(link.pair("12345").is_err(), "five digits");
@@ -158,9 +167,16 @@ mod tests {
         link.sync_now();
         std::thread::sleep(Duration::from_millis(800));
         assert!(!found("copied in the background"));
-        let qj_items = items.0.lock().unwrap();
-        assert_eq!(qj_items.len(), 3);
-        assert!(qj_items.values().all(|r| !r.stamp.deleted), "nothing deleted in Qingjian");
+        {
+            let qj_items = items.0.lock().unwrap();
+            assert_eq!(qj_items.len(), 3, "the JPEG does not come back as a PNG");
+            assert!(qj_items.values().all(|r| !r.stamp.deleted), "nothing deleted in Qingjian");
+        }
+
+        // copym's own items go to Qingjian
+        phone.add_text("copied on the computer".into(), Some("Mac".into())).unwrap();
+        assert!(wait(|| items.0.lock().unwrap().values().any(|r| r.text == "copied on the computer")), "sent to Qingjian");
+        assert_eq!(items.0.lock().unwrap().len(), 4);
     }
 
     /// LAN mode: copym shows a code, the other Qingjian enters it; the
@@ -170,7 +186,7 @@ mod tests {
         let items = Memory::default();
         let (tx, _rx) = channel();
         let qj = fake_qingjian(&tmp("qj-lan"), items.clone(), tx);
-        let phone = App::open(tmp("copym-lan").to_str().unwrap(), "phone", 0, "", false, 0, true).unwrap();
+        let phone = App::open(tmp("copym-lan").to_str().unwrap(), "phone", 0, "", false, 0, true, true).unwrap();
         let link = phone.qingjian().unwrap();
         let st: Value = serde_json::from_str(&link.status_json()).unwrap();
         assert_eq!(st["lan"], true);
@@ -188,7 +204,7 @@ mod tests {
         assert!(link.found("x", "x", "x", "not an address").is_err());
 
         drop(link);
-        phone.start_qingjian(false).unwrap();
+        phone.start_qingjian(false, true).unwrap();
         let link = phone.qingjian().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&link.status_json()).unwrap()["peers"].as_array().unwrap().len(), 1, "still paired");
         // the new link listens elsewhere (port 0 in tests): Qingjian learns it when copym connects

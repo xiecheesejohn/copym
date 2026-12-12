@@ -38,8 +38,9 @@ pub struct App {
 impl App {
     /// `peers`: extra addresses to dial (for networks that block mDNS).
     /// `qingjian_port`: port of the Qingjian link (0 = any, for tests);
-    /// `qingjian_lan`: open to the LAN instead of loopback only.
-    pub fn open(data_dir: &str, device_name: &str, port: u16, peers: &str, mdns: bool, qingjian_port: u16, qingjian_lan: bool) -> R<Arc<App>> {
+    /// `qingjian_lan`: open to the LAN instead of loopback only;
+    /// `qingjian_send`: offer copym's items to Qingjian too.
+    pub fn open(data_dir: &str, device_name: &str, port: u16, peers: &str, mdns: bool, qingjian_port: u16, qingjian_lan: bool, qingjian_send: bool) -> R<Arc<App>> {
         let static_peers = peers
             .split([',', ' ', '\n'])
             .filter(|p| !p.trim().is_empty())
@@ -76,7 +77,7 @@ impl App {
             }
             Err(e) => eprintln!("copym: sync unavailable: {e}"),
         }
-        if let Err(e) = app.start_qingjian(qingjian_lan) {
+        if let Err(e) = app.start_qingjian(qingjian_lan, qingjian_send) {
             eprintln!("copym: Qingjian link unavailable: {e}");
         }
         Ok(app)
@@ -214,6 +215,7 @@ impl App {
         if let (Some(sync), Some(item)) = (self.sync.get(), item) {
             sync.broadcast_item(item);
         }
+        self.local_changed();
         Ok(true)
     }
 
@@ -225,6 +227,7 @@ impl App {
         store.insert(content, source)?;
         drop(store);
         self.bump();
+        self.local_changed();
         Ok(())
     }
 
@@ -251,6 +254,7 @@ impl App {
         let item = to_sync_item(&Content::Text(text.clone()), copym_core::store::id_created(id));
         let tombs = self.store.lock().unwrap().edit_text(id, text)?;
         self.bump();
+        self.local_changed();
         if let Some(s) = self.sync.get() {
             if !tombs.is_empty() {
                 s.broadcast_delete(tombs);
@@ -292,13 +296,13 @@ impl App {
     }
 
     /// (Re)start the Qingjian link, on loopback or open to the LAN.
-    pub fn start_qingjian(self: &Arc<Self>, lan: bool) -> R<()> {
+    pub fn start_qingjian(self: &Arc<Self>, lan: bool, send: bool) -> R<()> {
         // stop the old one outside the lock: its threads may be in
         // `receive_from_qingjian`, which reads it
         let old = self.qingjian.write().unwrap().take();
         drop(old);
         let (dir, name, port) = &self.qingjian_args;
-        let q = crate::qingjian::start(dir, name, Arc::downgrade(self), *port, lan)?;
+        let q = crate::qingjian::start(dir, name, Arc::downgrade(self), *port, lan, send)?;
         *self.qingjian.write().unwrap() = Some(Arc::new(q));
         self.bump();
         Ok(())
@@ -306,16 +310,44 @@ impl App {
 
     /// An item Qingjian saw on the clipboard (`at`: Unix seconds); goes on
     /// to copym's own paired devices.
-    pub(crate) fn receive_from_qingjian(&self, content: Content, at: i64) -> R<()> {
+    pub(crate) fn receive_from_qingjian(&self, content: Content, at: i64) -> R<Option<i64>> {
         let source = Some(copym_core::t!("青简", "Qingjian").to_string());
-        let stored = copym_qingjian::store_received(&mut self.store.lock().unwrap(), &content, at, source)?;
-        if let Some((_, created)) = stored {
+        let got = copym_qingjian::store_received(&mut self.store.lock().unwrap(), &content, at, source)?;
+        if let Some((_, created)) = got.stored {
             self.bump();
             if let (Some(sync), Some(item)) = (self.sync.get(), to_sync_item(&content, created)) {
                 sync.broadcast_item(item);
             }
         }
-        Ok(())
+        Ok(got.created)
+    }
+
+    /// Items to offer Qingjian: (hash, created), newest first.
+    pub(crate) fn qingjian_inventory(&self, limit: usize) -> Vec<(u64, i64)> {
+        self.store.lock().unwrap().sync_inventory(limit, true, MAX_IMAGE_BYTES as u64)
+    }
+
+    pub(crate) fn content_by_hash(&self, hash: u64) -> Option<Content> {
+        self.store.lock().unwrap().get_by_hash(hash).ok().flatten().map(|(c, _)| c)
+    }
+
+    /// A new item here: offer it to Qingjian now.
+    fn local_changed(&self) {
+        if let Some(q) = self.qingjian() {
+            q.local_changed();
+        }
+    }
+
+    /// Offer copym's items to Qingjian or not (restarts the link).
+    pub fn qingjian_set_send(self: &Arc<Self>, send: bool) -> R<()> {
+        let lan = self.qingjian().is_some_and(|q| q.status().lan);
+        self.start_qingjian(lan, send)
+    }
+
+    /// Open to the LAN or loopback only (restarts the link).
+    pub fn qingjian_set_lan(self: &Arc<Self>, lan: bool) -> R<()> {
+        let send = self.qingjian().is_none_or(|q| q.status().send);
+        self.start_qingjian(lan, send)
     }
 
     pub fn qingjian_status(&self) -> String {
@@ -488,7 +520,10 @@ impl copym_sync::Host for SyncHost {
             }
         };
         self.with(|a| match a.store.lock().unwrap().insert_synced(content, Some(from.to_string()), item.created) {
-            Ok(Some(_)) => a.bump(),
+            Ok(Some(_)) => {
+                a.bump();
+                a.local_changed();
+            }
             Ok(None) => {}
             Err(e) => eprintln!("copym: store error: {e}"),
         })
@@ -534,7 +569,7 @@ mod tests {
 
     #[test]
     fn local_history_roundtrip() {
-        let app = App::open(&tmp("local"), "test-phone", 0, "", false, 0, false).unwrap();
+        let app = App::open(&tmp("local"), "test-phone", 0, "", false, 0, false, true).unwrap();
         let v0 = app.version();
         assert!(app.add_text("hello android".into(), None).unwrap());
         assert!(!app.add_text("   ".into(), None).unwrap());
@@ -556,7 +591,7 @@ mod tests {
     #[test]
     fn groups_and_types() {
         let dir = tmp("groups");
-        let app = App::open(&dir, "test-phone", 0, "", false, 0, false).unwrap();
+        let app = App::open(&dir, "test-phone", 0, "", false, 0, false, true).unwrap();
         app.add_text("https://example.com/x".into(), None).unwrap();
         app.add_text("#10B981".into(), None).unwrap();
         app.add_text("您的验证码是 482913".into(), Some("desk".into())).unwrap();
@@ -581,7 +616,7 @@ mod tests {
         assert!(app.set_groups(&bad.to_string()).is_err());
         // persisted
         drop(app);
-        let reopened = App::open(&dir, "test-phone", 0, "", false, 0, false).unwrap();
+        let reopened = App::open(&dir, "test-phone", 0, "", false, 0, false, true).unwrap();
         let g2: Value = serde_json::from_str(&reopened.groups_json()).unwrap();
         assert_eq!(g2["default"], "验证码");
 
@@ -593,9 +628,9 @@ mod tests {
 
     #[test]
     fn two_phones_pair_and_sync() {
-        let a = App::open(&tmp("a"), "phone-a", 0, "", false, 0, false).unwrap();
+        let a = App::open(&tmp("a"), "phone-a", 0, "", false, 0, false, true).unwrap();
         let a_port = serde_json::from_str::<Value>(&a.sync_status()).unwrap()["port"].as_u64().unwrap();
-        let b = App::open(&tmp("b"), "phone-b", 0, &format!("127.0.0.1:{a_port}"), false, 0, false).unwrap();
+        let b = App::open(&tmp("b"), "phone-b", 0, &format!("127.0.0.1:{a_port}"), false, 0, false, true).unwrap();
         a.add_text("before pairing".into(), None).unwrap();
         let pair: Value = serde_json::from_str(&a.pair_start().unwrap()).unwrap();
         let code = format!("{}@127.0.0.1:{}", pair["code"].as_str().unwrap(), pair["port"]);

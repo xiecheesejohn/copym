@@ -328,7 +328,7 @@ fn qingjian_cmd(args: &[String]) -> Result<(), String> {
         Response::Err(e) => return Err(e),
         Response::Json(j) => {
             let s: copym_qingjian::Status = serde_json::from_str(&j).map_err(|e| e.to_string())?;
-            println!("{}", tf!("青简：端口 {}，已收到 {} 条", "Qingjian: port {}, {} received", s.port, s.received));
+            println!("{}", tf!("青简：端口 {}，收到 {} 条，发出 {} 条", "Qingjian: port {}, {} received, {} sent", s.port, s.received, s.sent));
             if s.peers.is_empty() {
                 println!("{}", t!("尚未配对 - 运行 `copym qingjian code`", "not paired - run `copym qingjian code`"));
             }

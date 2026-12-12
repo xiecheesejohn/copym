@@ -107,6 +107,7 @@ impl Shared {
                 }
                 Request::EditText { id, text, copy } => {
                     let tombs = self.store.lock().unwrap().edit_text(id, text.clone())?;
+                    self.qingjian_changed();
                     if let Some(s) = self.sync.get() {
                         if !tombs.is_empty() {
                             s.broadcast_delete(tombs);
@@ -354,6 +355,13 @@ impl Shared {
                 }
             }
         })
+    }
+
+    /// A new item here: offer it to Qingjian now.
+    fn qingjian_changed(&self) {
+        if let Some(q) = self.qingjian.get() {
+            q.local_changed();
+        }
     }
 
     fn qingjian(&self) -> Result<&copym_qingjian::Qingjian, String> {
@@ -648,6 +656,7 @@ pub fn run() -> Result<(), String> {
             own_discovery: true,
             max_text_bytes: cfg.max_text_bytes,
             max_image_bytes: cfg.max_image_bytes,
+            send: cfg.qingjian_send,
         };
         match copym_qingjian::Qingjian::start(opts, Arc::new(QingjianSink(Arc::downgrade(&shared)))) {
             Ok(q) => {
@@ -742,6 +751,7 @@ pub fn run() -> Result<(), String> {
                     if let (Some(sync), Some(item)) = (shared.sync.get(), item) {
                         sync.broadcast_item(item);
                     }
+                    shared.qingjian_changed();
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -1039,9 +1049,15 @@ impl copym_sync::Host for SyncHost {
             return;
         }
         let is_image = matches!(content, Content::Image { .. });
-        match self.shared.store.lock().unwrap().insert_synced(content, Some(from.to_string()), item.created) {
-            Ok(Some(id)) if is_image => self.shared.queue_ocr(id),
-            Ok(_) => {}
+        let stored = self.shared.store.lock().unwrap().insert_synced(content, Some(from.to_string()), item.created);
+        match stored {
+            Ok(Some(id)) => {
+                if is_image {
+                    self.shared.queue_ocr(id);
+                }
+                self.shared.qingjian_changed();
+            }
+            Ok(None) => {}
             Err(e) => eprintln!("copym: store error: {e}"),
         }
     }
@@ -1075,14 +1091,14 @@ impl copym_sync::Host for SyncHost {
 struct QingjianSink(std::sync::Weak<Shared>);
 
 impl copym_qingjian::Sink for QingjianSink {
-    fn receive(&self, content: Content, at: i64) -> Result<(), String> {
-        let Some(shared) = self.0.upgrade() else { return Ok(()) };
+    fn receive(&self, content: Content, at: i64) -> Result<Option<i64>, String> {
+        let Some(shared) = self.0.upgrade() else { return Ok(None) };
         if shared.filters.read().unwrap().reject(&content, None).is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let source = Some(t!("青简", "Qingjian").to_string());
-        let stored = copym_qingjian::store_received(&mut shared.store.lock().unwrap(), &content, at, source)?;
-        if let Some((id, created)) = stored {
+        let got = copym_qingjian::store_received(&mut shared.store.lock().unwrap(), &content, at, source)?;
+        if let Some((id, created)) = got.stored {
             if matches!(content, Content::Image { .. }) {
                 shared.queue_ocr(id);
             }
@@ -1090,6 +1106,19 @@ impl copym_qingjian::Sink for QingjianSink {
                 sync.broadcast_item(item);
             }
         }
-        Ok(())
+        Ok(got.created)
+    }
+
+    /// The same items copym's own sync offers (images within its limits).
+    fn inventory(&self, limit: usize) -> Vec<(u64, i64)> {
+        let Some(s) = self.0.upgrade() else { return Vec::new() };
+        let items = s.store.lock().unwrap().sync_inventory(limit, s.sync_images, s.sync_max_image as u64);
+        items
+    }
+
+    fn content(&self, hash: u64) -> Option<Content> {
+        let s = self.0.upgrade()?;
+        let found = s.store.lock().unwrap().get_by_hash(hash).ok().flatten();
+        found.map(|(c, _)| c)
     }
 }

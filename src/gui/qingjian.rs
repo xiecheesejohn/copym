@@ -39,20 +39,24 @@ impl App {
     pub(super) fn qingjian_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         ui.add_space(12.0);
         ui.label(RichText::new(t!("青简输入法", "Qingjian keyboard")).size(14.0).strong().color(pal.text));
-        ui.label(
-            RichText::new(t!(
-                "接收青简（手机或电脑上）读到的剪贴板：手机上复制的内容会进入这里的历史。只接收，两边删除互不影响",
-                "receives what Qingjian (on a phone or computer) reads from the clipboard: copies on the phone land in this history. Receive only; deleting on either side does not delete on the other"
-            ))
-            .size(11.5)
-            .color(pal.faint),
-        );
-        ui.add_space(6.0);
         let Some(st) = self.qingjian.status.clone() else {
             let msg = self.qingjian.error.clone().unwrap_or_else(|| t!("无法获取状态", "cannot get the status").into());
             ui.label(RichText::new(msg).size(12.0).color(pal.dim));
             return;
         };
+        let about = if st.send {
+            t!(
+                "和青简（手机或电脑上）互通剪贴板：手机上复制的进这里的历史，这里复制的也出现在青简里。两边删除互不影响",
+                "shares the clipboard with Qingjian (on a phone or computer): copies on the phone land in this history and copies here show up in Qingjian. Deleting on one side does not delete on the other"
+            )
+        } else {
+            t!(
+                "接收青简（手机或电脑上）读到的剪贴板：手机上复制的内容会进入这里的历史。只接收，两边删除互不影响",
+                "receives what Qingjian (on a phone or computer) reads from the clipboard: copies on the phone land in this history. Receive only; deleting on either side does not delete on the other"
+            )
+        };
+        ui.label(RichText::new(about).size(11.5).color(pal.faint));
+        ui.add_space(6.0);
 
         if !st.peers.is_empty() {
             section(ui, pal, |ui| {
@@ -88,8 +92,8 @@ impl App {
                         ui.label(RichText::new(info).size(11.5).color(pal.faint));
                     });
                 }
-                if st.received > 0 {
-                    ui.label(RichText::new(tf!("本次运行已收到 {} 条", "{} received since copym started", st.received)).size(11.5).color(pal.faint));
+                if st.received + st.sent > 0 {
+                    ui.label(RichText::new(tf!("本次运行收到 {} 条，发出 {} 条", "since copym started: {} received, {} sent", st.received, st.sent)).size(11.5).color(pal.faint));
                 }
             });
             ui.add_space(8.0);

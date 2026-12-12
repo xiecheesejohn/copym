@@ -44,6 +44,10 @@ class Prefs(ctx: Context) {
     var qingjianLan: Boolean
         get() = p.getBoolean("qingjian_lan", false)
         set(v) = p.edit().putBoolean("qingjian_lan", v).apply()
+    /** copym's items go to Qingjian too (two-way). */
+    var qingjianSend: Boolean
+        get() = p.getBoolean("qingjian_send", true)
+        set(v) = p.edit().putBoolean("qingjian_send", v).apply()
     var lastClipStamp: Long
         get() = p.getLong("last_clip_stamp", 0)
         set(v) = p.edit().putLong("last_clip_stamp", v).apply()
@@ -66,7 +70,7 @@ object Core {
             ?.apply { setReferenceCounted(false); acquire() }
         try {
             val prefs = Prefs(app)
-            Native.open(File(app.filesDir, "copym").absolutePath, deviceName(app), prefs.peers, prefs.qingjianLan)
+            Native.open(File(app.filesDir, "copym").absolutePath, deviceName(app), prefs.peers, prefs.qingjianLan, prefs.qingjianSend)
             ready = true
             if (prefs.qingjianLan) QingjianNsd.start(app)
         } catch (e: Throwable) {
