@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "copym"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "arboard",
  "copym-core",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "copym-android"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "copym-core",
  "copym-qingjian",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "copym-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "lz4_flex",
  "memchr",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "copym-qingjian"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "copym-core",
  "image",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "copym-sync"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "copym-core",
  "getrandom 0.4.3",

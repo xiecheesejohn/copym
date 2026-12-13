@@ -77,7 +77,7 @@ impl Shared {
                 Request::Activate { id } => {
                     let mut store = self.store.lock().unwrap();
                     let Some(content) = store.get(id)? else { return Err("item not found".into()) };
-                    self.writer.lock().unwrap().set(&content)?;
+                    self.set_clipboard(&content)?;
                     let source = store.source(id);
                     let new_id = store.insert(content, source)?; // move to top
                     if store.needs_ocr(new_id) {
@@ -85,6 +85,8 @@ impl Shared {
                             let _ = tx.send(new_id);
                         }
                     }
+                    drop(store);
+                    self.qingjian_changed();
                     Response::Ok
                 }
                 Request::Delete { id } => {
@@ -107,7 +109,6 @@ impl Shared {
                 }
                 Request::EditText { id, text, copy } => {
                     let tombs = self.store.lock().unwrap().edit_text(id, text.clone())?;
-                    self.qingjian_changed();
                     if let Some(s) = self.sync.get() {
                         if !tombs.is_empty() {
                             s.broadcast_delete(tombs);
@@ -123,17 +124,26 @@ impl Shared {
                     }
                     if copy {
                         let content = Content::Text(text);
-                        self.writer.lock().unwrap().set(&content)?;
+                        self.set_clipboard(&content)?;
                         let source = self.store.lock().unwrap().source(id);
                         self.store.lock().unwrap().insert(content, source)?;
                     }
+                    self.qingjian_changed();
                     Response::Ok
                 }
                 Request::CopyText { text, record } => {
                     let content = Content::Text(text);
-                    self.set_clipboard(&content, record)?;
+                    // Recorded and broadcast directly below so Wayland (which
+                    // ignores its own selections) and other platforms behave
+                    // the same, without double-recording via the monitor.
+                    self.set_clipboard(&content)?;
                     if record {
+                        let item = self.sync.get().and_then(|_| self.to_sync_item(&content, crate::model::now_secs()));
                         self.store.lock().unwrap().insert(content, None)?;
+                        if let (Some(sync), Some(item)) = (self.sync.get(), item) {
+                            sync.broadcast_item(item);
+                        }
+                        self.qingjian_changed();
                     }
                     Response::Ok
                 }
@@ -141,7 +151,7 @@ impl Shared {
                     let mut ids: std::collections::VecDeque<u64> = ids.into();
                     let first = ids.pop_front().ok_or(t!("没有选中条目", "no items selected"))?;
                     let content = self.store.lock().unwrap().get(first)?.ok_or(t!("条目不存在", "item not found"))?;
-                    self.set_clipboard(&content, false)?;
+                    self.set_clipboard(&content)?;
                     let total = ids.len() + 1;
                     *self.queue.lock().unwrap() = PasteQueue { ids, total };
                     self.queue_info()
@@ -294,17 +304,13 @@ impl Shared {
         }
     }
 
-    /// Convert stored content to the sync wire format (None if not shareable).
-    /// Put content on the clipboard; `record: false` keeps the copy we are
-    /// about to see out of the history.
-    fn set_clipboard(&self, content: &Content, record: bool) -> Result<(), String> {
-        if !record {
-            *self.skip.lock().unwrap() = Some((content.hash(), std::time::Instant::now()));
-        }
+    /// Write to the system clipboard and ask the monitor to ignore this echo.
+    fn set_clipboard(&self, content: &Content) -> Result<(), String> {
+        *self.skip.lock().unwrap() = Some((content.hash(), std::time::Instant::now()));
         self.writer.lock().unwrap().set(content)
     }
 
-    /// Was this copy made by us with `record: false`?
+    /// Was this copy written by the daemon itself?
     fn skipped(&self, content: &Content) -> bool {
         let mut skip = self.skip.lock().unwrap();
         match *skip {
@@ -326,7 +332,7 @@ impl Shared {
     fn paste_next(&self) -> Result<(), String> {
         let id = self.queue.lock().unwrap().ids.pop_front().ok_or(t!("粘贴队列是空的", "the paste queue is empty"))?;
         let content = self.store.lock().unwrap().get(id)?.ok_or(t!("条目不存在", "item not found"))?;
-        self.set_clipboard(&content, false)?;
+        self.set_clipboard(&content)?;
         crate::paste::wait_modifiers_released(std::time::Duration::from_millis(1500));
         crate::paste::send(&self.paste_shortcut.lock().unwrap().clone())
     }

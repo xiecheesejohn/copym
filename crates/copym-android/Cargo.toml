@@ -1,6 +1,6 @@
 [package]
 name = "copym-android"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2024"
 description = "JNI library behind the copym Android app (history store + encrypted LAN sync)"
 license = "GPL-3.0-or-later"

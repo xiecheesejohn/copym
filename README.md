@@ -252,7 +252,6 @@ Both ways: new items in copym (like copies from the computer) show up in Qingjia
 
 To only receive, turn off "send to Qingjian" in the settings (`qingjian_send = false`). copym can also start the pairing: under "Qingjian devices nearby" click "pair" and enter the code that Qingjian shows (`copym qingjian pair CODE@IP:PORT` on the command line). copym listens on port 53329 (`qingjian_port`), so allow it through the firewall; Qingjian's desktop app can run alongside (it uses 53319).
 
-The Android app is in Chinese only for now.
 
 ### Command line
 

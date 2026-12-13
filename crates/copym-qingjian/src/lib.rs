@@ -7,9 +7,11 @@
 //! becomes one of those devices: on the phone over loopback, on a computer
 //! over the LAN.
 //!
-//! copym only receives: what it lists back is marked `forgotten`, so Qingjian
-//! never asks copym for anything and never deletes because of copym. Deletions
-//! made in Qingjian are not applied either. The [`Sink`] stores what arrives.
+//! Two-way when [`Options::send`] is enabled: copym offers its recent items
+//! under Qingjian's content ids and stores what arrives through [`Sink`].
+//! Deletions stay local on both sides: items deleted in copym (or no longer
+//! offered) are marked `forgotten`, and deletions made in Qingjian are kept in
+//! the ledger without deleting from copym.
 
 use copym_core::imgutil;
 use copym_core::model::{now_secs, Content};
@@ -406,7 +408,18 @@ impl Replica for CopymReplica {
                     Some(e) if e.stamp.deleted && e.local == Some(created) => continue,
                     Some(e) => (e.stamp.id.clone(), local_at(&e, created)),
                     None => match self.id_of(hash) {
-                        Some(id) => (id, created * 1000),
+                        Some(id) => {
+                            let by_id = self.ledger.lock().unwrap().entries.get(&id).cloned();
+                            match by_id {
+                                Some(e) if e.converted => continue,
+                                // Qingjian deleted this content before we ever exchanged it
+                                // (so the ledger has no hash/local): keep it deleted there
+                                // unless it was copied again here after the deletion.
+                                Some(e) if e.stamp.deleted && (e.local == Some(created) || (e.local.is_none() && created * 1000 <= e.stamp.at)) => continue,
+                                Some(e) => (id, local_at(&e, created)),
+                                None => (id, created * 1000),
+                            }
+                        }
                         None => continue,
                     },
                 };
@@ -432,14 +445,24 @@ impl Replica for CopymReplica {
         let Some((hash, created)) = found else { return Ok(None) };
         let Some(content) = self.sink.content(hash) else { return Ok(None) };
         let mut ledger = self.ledger.lock().unwrap();
-        let at = ledger.entries.get(id).map_or(created * 1000, |e| local_at(e, created));
+        let prev = ledger.entries.get(id).cloned();
+        let at = prev.as_ref().map_or(created * 1000, |e| local_at(e, created));
         let Some(record) = from_content(content, at, self.max_text, self.max_image) else { return Ok(None) };
         if record.stamp.id != id {
             return Ok(None);
         }
-        // remembered, so it is not taken back after it is deleted here
-        ledger.put(Entry { stamp: record.stamp.clone(), hash: Some(hash), local: Some(created), converted: false }).map_err(|e| SyncError::Storage(e.to_string()))?;
-        self.state.lock().unwrap().sent += 1;
+        // `qingjian-clipboard-sync`'s Watcher::finish() also calls `record()`
+        // locally on the newest received item to inspect its RecordKind. That
+        // entry is already recorded with the exact same stamp and local time,
+        // so skip rewriting the ledger and avoid inflating `sent`.
+        let already_recorded = prev.as_ref().is_some_and(|e| {
+            e.stamp == record.stamp && e.hash == Some(hash) && e.local == Some(created) && !e.converted
+        });
+        if !already_recorded {
+            // remembered, so it is not taken back after it is deleted here
+            ledger.put(Entry { stamp: record.stamp.clone(), hash: Some(hash), local: Some(created), converted: false }).map_err(|e| SyncError::Storage(e.to_string()))?;
+            self.state.lock().unwrap().sent += 1;
+        }
         Ok(Some(record))
     }
 
@@ -726,7 +749,7 @@ mod tests {
         link.local_changed();
         assert!(wait(|| qj_has("new on the computer")), "pushed right away");
         assert_eq!(items.0.lock().unwrap().len(), 4, "nothing of Qingjian's comes back twice");
-        assert!(link.status().sent >= 2);
+        assert_eq!(link.status().sent, 2, "receiving from Qingjian must not inflate sent");
 
         // deleting in copym deletes nothing in Qingjian, and nothing comes back
         let id = sink.0.lock().unwrap().list(&Query::All, Filter::All, 50).into_iter().find(|m| m.preview == "on the phone").unwrap().id;
@@ -766,6 +789,34 @@ mod tests {
         }
         assert_eq!(lines(), before, "the deletion is not fetched again and again");
         assert!(items.0.lock().unwrap().values().any(|r| r.stamp.deleted), "not undone in Qingjian");
+
+        // item existed locally before ever entering the ledger, while Qingjian
+        // has a newer tombstone for the same content: settles without looping,
+        // and copying it again later still sends it back to Qingjian.
+        let both_text = "copied on both sides before delete";
+        sink.0.lock().unwrap().insert(Content::Text(both_text.into()), None).unwrap();
+        let tomb_at = now_secs() * 1000 + 1500;
+        let rec = Record::text(both_text.into(), tomb_at);
+        items.0.lock().unwrap().insert(rec.stamp.id.clone(), Record::tombstone(rec.stamp, RecordKind::Text));
+        qj.notify_changed();
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(sink.texts().contains(&both_text.to_string()));
+        let before_unseen = lines();
+        for _ in 0..3 {
+            link.sync_now();
+            qj.notify_changed();
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        assert_eq!(lines(), before_unseen, "unexchanged local item with newer Qingjian tombstone settles");
+        assert!(items.0.lock().unwrap().get(&Record::text(both_text.into(), 0).stamp.id).is_some_and(|r| r.stamp.deleted));
+
+        // copy something else, then copy it again strictly after the tombstone
+        // time -> reaches Qingjian (Store::insert skips when already on top)
+        sink.0.lock().unwrap().insert(Content::Text("something in between".into()), None).unwrap();
+        std::thread::sleep(Duration::from_millis(2200));
+        sink.0.lock().unwrap().insert(Content::Text(both_text.into()), None).unwrap();
+        link.local_changed();
+        assert!(wait(|| items.0.lock().unwrap().get(&Record::text(both_text.into(), 0).stamp.id).is_some_and(|r| !r.stamp.deleted)), "re-copy after tombstone reaches Qingjian");
     }
 
     fn tmp(name: &str) -> PathBuf {

@@ -13,15 +13,15 @@ android {
         applicationId = "io.github.xiecheesejohn.copym"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.2.8"
+        versionCode = 11
+        versionName = "0.2.9"
     }
 
     // Release signing comes from environment variables (CI secrets); without
     // them the release build is signed with the local debug key.
     val keystore = System.getenv("COPYM_KEYSTORE")
     signingConfigs {
-        if (keystore != null) {
+        if (!keystore.isNullOrBlank()) {
             create("release") {
                 storeFile = file(keystore)
                 storePassword = System.getenv("COPYM_KEYSTORE_PASSWORD")

@@ -140,8 +140,23 @@ jobs:
         run: |
           cargo install cargo-ndk --locked
           echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+      # Sign the APK with the project's release keystore (secrets
+      # ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+      # ANDROID_KEY_PASSWORD), so upgrades install in place across releases.
+      # Forks without the secrets fall back to Gradle's debug key.
+      - name: Decode Android signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then echo "no Android keystore: debug signature"; exit 0; fi
+          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "COPYM_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
       - name: Build APK
         working-directory: android
+        env:
+          COPYM_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          COPYM_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          COPYM_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --console=plain
       - name: Name APKs by architecture
         run: |
@@ -151,6 +166,18 @@ jobs:
             cp "$f" "dist/copym-$COPYM_VERSION-android-$abi.apk"
           done
           ls -l dist
+      - name: Verify APK signature
+        run: |
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          for f in dist/*.apk; do
+            out=$("$apksigner" verify --print-certs "$f")
+            echo "$f:"
+            echo "$out" | grep -E 'Signer #1 certificate (DN|SHA-256)'
+            if [ -n "${COPYM_KEYSTORE:-}" ] && echo "$out" | grep -q 'CN=Android Debug'; then
+              echo "::error::$f is signed with the debug key instead of the release keystore"
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: copym-${{ env.COPYM_VERSION }}-android
