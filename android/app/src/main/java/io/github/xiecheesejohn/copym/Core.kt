@@ -1,6 +1,5 @@
 package io.github.xiecheesejohn.copym
 
-import android.app.Application
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -17,18 +16,14 @@ import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
 
-class CopymApp : Application() {
-    override fun onCreate() {
-        super.onCreate()
-        Core.init(this)
-    }
-}
-
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("copym", Context.MODE_PRIVATE)
     var backgroundSync: Boolean
         get() = p.getBoolean("background_sync", false)
         set(v) = p.edit().putBoolean("background_sync", v).apply()
+    var startOnBoot: Boolean
+        get() = p.getBoolean("start_on_boot", false)
+        set(v) = p.edit().putBoolean("start_on_boot", v).apply()
     /** Manual peer addresses (IP or IP:port), for networks that block mDNS. */
     var peers: String
         get() = p.getString("peers", "") ?: ""
@@ -53,6 +48,8 @@ class Prefs(ctx: Context) {
         set(v) = p.edit().putLong("last_clip_stamp", v).apply()
 }
 
+// Only activities and SyncService start the engine. Application.onCreate
+// would start it even for a boot broadcast that the user opted out of.
 object Core {
     @Volatile var error: String? = null
         private set

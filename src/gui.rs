@@ -240,9 +240,7 @@ fn open_window(
                 app.actions = Some(0);
             }
             if let Some(section) = open.strip_prefix("settings") {
-                let mut st = Settings::new(&app.cfg, app.autostart);
-                st.section = section.trim_start_matches(':').parse().unwrap_or(0);
-                app.settings = Some(st);
+                app.open_settings().section = section.trim_start_matches(':').parse().unwrap_or(0);
             }
             if open == "groups" {
                 app.editor = Some(Editor::new(&app.groups, app.group));
@@ -621,7 +619,6 @@ struct App {
     selected: usize,
     dirty: bool,
     paused: bool,
-    autostart: bool,
     thumbs: HashMap<u64, Option<TextureHandle>>,
     detail: Option<(u64, Detail)>,
     /// Keyboard / find state of the detail pane.
@@ -732,6 +729,7 @@ enum Act {
     CheckUpdate,
     OpenUpdate(String),
     Settings,
+    Autostart,
     Restart,
     Quit,
 }
@@ -821,7 +819,6 @@ impl App {
             selected: 0,
             dirty: true,
             paused: false,
-            autostart: crate::autostart::is_enabled(),
             thumbs: HashMap::new(),
             detail: None,
             dview: DetailView::default(),
@@ -1269,6 +1266,7 @@ impl App {
             _ => (ic::SUN_MOON, t!("外观：跟随系统", "appearance: system")),
         };
         rows.push(act(Act::Theme, theme_icon, theme_label.into(), "t"));
+        rows.push(act(Act::Autostart, ic::POWER, t!("登录时自动启动…", "start at login…").into(), "a"));
         rows.push(act(Act::Sync, ic::WIFI, t!("局域网同步…", "LAN sync…").into(), "s"));
         rows.push(act(Act::Groups, ic::LAYERS, t!("管理分组…", "manage groups…").into(), "g"));
         rows.push(act(Act::Settings, ic::SETTINGS, t!("设置…", "settings…").into(), ","));
@@ -1427,7 +1425,10 @@ impl App {
                     self.notify(t!("正在检查更新…", "checking for updates…"));
                 }
             }
-            Act::Settings => self.open_settings(),
+            Act::Settings => {
+                self.open_settings();
+            }
+            Act::Autostart => self.open_settings().focus_autostart = true,
         }
         None
     }

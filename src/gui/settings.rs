@@ -25,6 +25,9 @@ pub(super) struct Settings {
     sync_peers: String,
     app_input: String,
     autostart: bool,
+    orig_autostart: bool,
+    /// Jump here from the actions menu without changing the setting.
+    pub(super) focus_autostart: bool,
     msg: Option<(String, bool)>,
     /// Saved settings that only take effect after a restart.
     restart: bool,
@@ -46,6 +49,8 @@ impl Settings {
             sync_peers: cfg.sync_peers.join("\n"),
             app_input: String::new(),
             autostart,
+            orig_autostart: autostart,
+            focus_autostart: false,
             msg: None,
             restart: false,
             frames: 0,
@@ -387,6 +392,11 @@ impl App {
             ui.add_space(8.0);
             if let Some((msg, err)) = &st.msg {
                 ui.label(RichText::new(msg).size(12.0).color(if *err { pal.danger } else { pal.ok }));
+            } else if st.autostart != st.orig_autostart {
+                ui.label(RichText::new(t!(
+                    "自动启动尚未保存。按 Ctrl+S 保存，或按 ZZ 保存并关闭。",
+                    "Start at login is unsaved. Ctrl+S saves, ZZ saves and closes."
+                )).size(12.0).color(pal.accent));
             }
             ui.horizontal(|ui| {
                 if ui.button(format!("{}  {}", icons::FILE_COG, t!("打开配置文件", "open config file"))).on_hover_text(crate::config::config_path().display().to_string()).clicked() {
@@ -408,8 +418,16 @@ impl App {
         if modal.should_close() && !ctx.text_edit_focused() && !egui::Popup::is_any_open(ctx) {
             keep = false;
         }
+        if save || !keep {
+            st.draft.ignore_patterns = lines(&st.ignore_patterns);
+            st.draft.sync_peers = lines(&st.sync_peers);
+        }
         if save {
             self.save_settings(ctx, &mut st);
+            // ZZ must leave the error (and the draft) on screen if saving failed.
+            keep |= matches!(st.msg, Some((_, true)));
+        } else if !keep && (st.autostart != st.orig_autostart || !st.draft.changed(&st.orig).is_empty()) {
+            self.notify(t!("已放弃未保存的更改", "Discarded unsaved changes"));
         }
         if restart {
             restart_copym();
@@ -434,7 +452,23 @@ impl App {
                 row(ui, pal, rows, icons::LIST_ORDERED, t!("粘贴队列快捷键", "paste-queue shortcut"), t!("标记条目后按 P，再用它逐条粘贴 · 重启后生效", "mark items, press P, then paste them one by one · after a restart"), |ui, k| {
                     text(ui, &mut d.paste_next_hotkey, "Alt+Shift+V", k)
                 });
-                row(ui, pal, rows, icons::POWER, t!("登录时自动启动", "start at login"), "", |ui, k| toggle(ui, pal, &mut st.autostart, k));
+                if std::mem::take(&mut st.focus_autostart) {
+                    rows.focus = rows.count;
+                    rows.reveal = true;
+                }
+                let login_note = if cfg!(target_os = "macos") {
+                    t!("系统设置 › 通用 › 登录项", "System Settings › Login Items")
+                } else if cfg!(windows) {
+                    t!("任务管理器 › 启动应用", "Task Manager › Startup apps")
+                } else {
+                    t!("XDG 自启。平铺窗口管理器可能需手动配置，如 Hyprland 的 exec-once = copym daemon",
+                       "XDG autostart. Tiling window managers may need manual setup, e.g. exec-once = copym daemon in Hyprland")
+                };
+                let before = st.autostart;
+                row(ui, pal, rows, icons::POWER, t!("登录时自动启动", "start at login"), login_note, |ui, k| toggle(ui, pal, &mut st.autostart, k));
+                if before != st.autostart {
+                    st.msg = None;
+                }
                 row(ui, pal, rows, icons::DOWNLOAD, t!("自动检查更新", "check for updates"), t!("每天一次，只提示不自动安装", "daily; never installs by itself"), |ui, k| {
                     toggle(ui, pal, &mut d.check_updates, k)
                 });
@@ -585,15 +619,13 @@ impl App {
     }
 
     fn save_settings(&mut self, ctx: &egui::Context, st: &mut Settings) {
-        st.draft.ignore_patterns = lines(&st.ignore_patterns);
-        st.draft.sync_peers = lines(&st.sync_peers);
         if let Some(bad) = st.draft.ignore_patterns.iter().find_map(|p| regex_lite::Regex::new(p).err().map(|e| format!("{p}: {e}"))) {
             st.msg = Some((tf!("正则有误：{bad}", "Invalid regular expression: {bad}"), true));
             return;
         }
-        if st.autostart != self.autostart {
+        if st.autostart != st.orig_autostart {
             match crate::autostart::set(st.autostart) {
-                Ok(_) => self.autostart = st.autostart,
+                Ok(_) => st.orig_autostart = st.autostart,
                 Err(e) => {
                     st.msg = Some((tf!("自动启动设置失败：{e}", "Could not change start at login: {e}"), true));
                     return;
@@ -697,6 +729,28 @@ mod tests {
     fn row(h: &Harness<'static, App>) -> (usize, usize) {
         let st = h.state().settings.as_ref().expect("settings open");
         (st.section, st.row)
+    }
+
+    #[test]
+    fn autostart_action_opens_a_draft_and_failed_zz_keeps_it() {
+        let mut h = harness();
+        h.state_mut().settings = None;
+        h.state_mut().actions = Some(0);
+        typed(&mut h, "a");
+        let original = crate::autostart::is_enabled();
+        assert_eq!(h.state().settings.as_ref().unwrap().autostart, original);
+        typed(&mut h, " ");
+        let st = h.state_mut().settings.as_mut().unwrap();
+        assert_eq!(st.autostart, !original);
+        assert_eq!(st.orig_autostart, original);
+        st.ignore_patterns = "[".into(); // validation fails before touching the OS
+        typed(&mut h, "ZZ");
+        let st = h.state().settings.as_ref().unwrap();
+        assert!(matches!(st.msg, Some((_, true))));
+        assert_eq!(st.autostart, !original);
+        typed(&mut h, "q");
+        assert!(h.state().settings.is_none());
+        assert!(h.state().notice.is_some());
     }
 
     /// Tab focused the first control of the next section (a drop-down in

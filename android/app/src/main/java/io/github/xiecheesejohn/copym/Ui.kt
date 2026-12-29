@@ -1,6 +1,7 @@
 package io.github.xiecheesejohn.copym
 
 import android.graphics.BitmapFactory
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -141,6 +142,7 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     var bgSync by remember { mutableStateOf(Prefs(ctx).backgroundSync) }
+    var startOnBoot by remember { mutableStateOf(Prefs(ctx).startOnBoot) }
     var preview by remember { mutableStateOf<Item?>(null) }
     // several items at once (start with "Select" in the preview)
     val marked = remember { androidx.compose.runtime.mutableStateListOf<Long>() }
@@ -379,6 +381,25 @@ fun MainScreen(onBackgroundSyncChanged: (Boolean) -> Unit, onQuit: () -> Unit) {
                                 bgSync = !bgSync
                                 onBackgroundSyncChanged(bgSync)
                                 menu = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(tr("开机自启", "Start on boot"))
+                                    val hint = when {
+                                        !bgSync -> tr("需先开启「后台保持同步」", "Requires background sync")
+                                        Build.VERSION.SDK_INT >= 35 -> tr("开机后点通知恢复同步", "Tap the notification after reboot")
+                                        else -> null
+                                    }
+                                    if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall)
+                                }
+                            },
+                            enabled = bgSync,
+                            trailingIcon = { Checkbox(checked = startOnBoot, onCheckedChange = null, enabled = bgSync) },
+                            onClick = {
+                                startOnBoot = !startOnBoot
+                                Prefs(ctx).startOnBoot = startOnBoot
                             },
                         )
                         DropdownMenuItem(
