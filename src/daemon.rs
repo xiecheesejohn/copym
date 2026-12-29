@@ -524,14 +524,13 @@ pub fn run() -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    #[cfg(target_os = "macos")]
-    if crate::autostart::is_enabled() {
-        // older versions wrote a login item without a log file
-        let _ = crate::autostart::set(true);
-    }
     if ipc::Client::connect().is_ok() {
         eprintln!("copym: daemon already running");
         return Ok(());
+    }
+    // Follow a moved executable, but never point the login item at a test instance.
+    if !config::is_secondary_instance() && let Err(e) = crate::autostart::refresh() {
+        eprintln!("copym: autostart: {e}");
     }
     let cfg = Config::load();
     let store = Store::open(&config::data_dir().join("history.sqlite"), cfg.max_items)?;

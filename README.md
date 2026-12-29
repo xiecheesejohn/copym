@@ -27,7 +27,7 @@ copym 是一个剪贴板历史管理器，支持 Linux、Windows、macOS 和安�
 | Linux | `copym-*-linux-x86_64.tar.gz` | 把 `copym` 放到 `~/.local/bin` 运行一次 |
 | 安卓 | `copym-*-android-arm64-v8a.apk` | 直接安装（老手机选 `armeabi-v7a`，不确定选 `universal`） |
 
-开机自动启动：在设置里打开（弹窗中按 `Ctrl+,`，macOS 按 `⌘,`），或者运行 `copym autostart on`。
+桌面端登录时自动启动：在弹窗中按 `Space` 再按 `a`，打开开关后按 `Ctrl+S` 或 `ZZ` 保存。也可运行 `copym autostart on`（关闭用 `off`）。macOS 请先将 copym.app 拖入「应用程序」并从那里打开。Linux 使用 XDG 自启，若窗口管理器不支持，请在其配置中启动 `copym daemon`（如 Hyprland 的 `exec-once = copym daemon`）。
 
 ### 基本用法
 
@@ -58,6 +58,7 @@ copym 是一个剪贴板历史管理器，支持 Linux、Windows、macOS 和安�
 | `e` | 编辑备注（搜索时也会搜备注） |
 | `E` | 编辑内容：保存后条目留在原位，固定和备注不变；⇧⏎ 保存并复制 |
 | `Space` | 操作菜单 |
+| `Ctrl+,` | 打开设置 |
 | `:` | 命令，如 `:restart`、`:set bg=dark`、`:set lang=en` |
 | `?` | 查看全部按键和命令 |
 | `Esc` / `q` | 关闭弹窗 |
@@ -94,6 +95,8 @@ hotkey = "Ctrl+Alt+R"   # 在任何地方复制后按它，直接把这条放进
 之后同一局域网内的设备会自动连接，新复制的内容实时同步（端到端加密，同步来的内容只进历史，不会改动你当前的剪贴板）。需要放行 TCP 47800 和 UDP 5353 端口。
 
 ### 安卓
+
+要在重启或更新应用后恢复同步，在右上角菜单里先打开「后台保持同步」，再打开「开机自启」（默认关闭）。Android 15 及以上需在重启后点通知恢复同步。若未允许通知，直接打开 copym 即可。
 
 安卓系统不允许应用在后台读取剪贴板，所以手机上的用法是：
 - **电脑 → 手机**：配对后电脑上复制的内容自动出现在手机上，点一下就复制。
@@ -166,7 +169,7 @@ Download from [Releases](https://github.com/xiecheesejohn/copym/releases/latest)
 | Linux | `copym-*-linux-x86_64.tar.gz` | Put `copym` in `~/.local/bin` and run it once |
 | Android | `copym-*-android-arm64-v8a.apk` | Install it (older phones: `armeabi-v7a`; not sure: `universal`) |
 
-Start at login: turn it on in the settings (`Ctrl+,` in the popup, `⌘,` on macOS) or run `copym autostart on`.
+On desktop, press `Space` then `a` in the popup, turn on "start at login" and save with `Ctrl+S` or `ZZ`. You can also run `copym autostart on` (or `off` to disable it). On macOS, drag copym.app into Applications and open it there first. On Linux, if your window manager skips XDG autostart, configure it to run `copym daemon` (e.g. `exec-once = copym daemon` in Hyprland).
 
 ### Basic use
 
@@ -197,6 +200,7 @@ Start at login: turn it on in the settings (`Ctrl+,` in the popup, `⌘,` on mac
 | `e` | Edit the note (search finds notes too) |
 | `E` | Edit the text: the item keeps its place, pin and note; ⇧⏎ saves and copies |
 | `Space` | Action menu |
+| `Ctrl+,` | Open settings |
 | `:` | Commands such as `:restart`, `:set bg=dark`, `:set lang=zh` |
 | `?` | All keys and commands |
 | `Esc` / `q` | Close the popup |
@@ -233,6 +237,8 @@ Pinned items are never removed by the history limit.
 Paired devices on the same LAN then connect by themselves and sync new copies in real time (end-to-end encrypted; synced items go into the history only, your current clipboard is left alone). Allow TCP 47800 and UDP 5353 through the firewall.
 
 ### Android
+
+To resume sync after a reboot or app update, turn on "Keep syncing in the background" and then "Start on boot" (off by default) in the top-right menu. On Android 15 and later, tap the notification after rebooting to resume sync. If notifications are disabled, open copym.
 
 Android does not let apps read the clipboard in the background, so on the phone:
 - **Computer → phone**: after pairing, copies from the computer show up on the phone; tap one to copy it.

@@ -523,7 +523,9 @@ impl App {
             "set" | "se" => self.set_option(arg),
             "colo" | "colorscheme" | "theme" => self.set_option(&format!("bg={arg}")),
             "lang" | "language" => self.set_option(&format!("lang={arg}")),
-            "settings" | "options" | "opt" | "options!" => self.open_settings(),
+            "settings" | "options" | "opt" | "options!" => {
+                self.open_settings();
+            }
             "sync" => {
                 let _ = self.run_act(ctx, Act::Sync);
             }
@@ -632,7 +634,9 @@ impl App {
                 self.regex = false;
                 self.dirty = true;
             }
-            "" => self.open_settings(),
+            "" => {
+                self.open_settings();
+            }
             _ => self.notify(tf!("E518: 未知的选项：{key}", "E518: Unknown option: {key}")),
         }
     }
@@ -644,8 +648,8 @@ impl App {
         }
     }
 
-    pub(super) fn open_settings(&mut self) {
-        self.settings = Some(Settings::new(&self.cfg, self.autostart));
+    pub(super) fn open_settings(&mut self) -> &mut Settings {
+        self.settings.insert(Settings::new(&self.cfg, crate::autostart::is_enabled()))
     }
 
     // --------------------------------------------------------------- help --
