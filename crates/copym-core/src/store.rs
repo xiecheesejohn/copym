@@ -30,7 +30,8 @@
 //! instead of freezing the caller.
 
 use crate::imgutil;
-use crate::model::{now_secs, Content, Filter, GroupRule, ItemMeta, Kind};
+use crate::groups::Groups;
+use crate::model::{now_secs, Content, Filter, GroupRule, ItemMeta, Kind, QueryFilter};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -42,7 +43,7 @@ const TOMB_TTL: i64 = 30 * 86_400;
 const PREVIEW_CHARS: usize = 600;
 const THUMB_SIZE: u32 = 480;
 /// OCR text sent to the GUI per item (search always uses the full text).
-const OCR_VIEW_CHARS: usize = 4000;
+pub const OCR_VIEW_CHARS: usize = 4000;
 /// Up to version 1 the full-text index only held the first 64 KB of a text;
 /// opening such a database indexes the rest of the longer ones once.
 const OLD_INDEX_BYTES: i64 = 64 * 1024;
@@ -112,8 +113,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
 ";
 
 const COLS: &str = "SELECT i.id, i.kind, i.created, i.pinned, i.hash, i.chars, i.lines, i.bytes, i.width, i.height, i.source";
-const WITH_TEXT: &str =
-    ", b.z, o.text, n.text FROM items i LEFT JOIN body b ON b.id = i.id LEFT JOIN ocr o ON o.id = i.id LEFT JOIN note n ON n.id = i.id";
+const TEXT_JOINS: &str = "LEFT JOIN body b ON b.id = i.id LEFT JOIN ocr o ON o.id = i.id LEFT JOIN note n ON n.id = i.id";
 const NO_TEXT: &str = ", NULL, NULL, n.text FROM items i LEFT JOIN note n ON n.id = i.id";
 
 type R<T> = Result<T, String>;
@@ -123,7 +123,11 @@ fn e<E: std::fmt::Display>(err: E) -> String {
 }
 
 fn select(with_text: bool) -> String {
-    format!("{COLS}{}", if with_text { WITH_TEXT } else { NO_TEXT })
+    if with_text { select_text("items i") } else { format!("{COLS}{NO_TEXT}") }
+}
+
+fn select_text(from: &str) -> String {
+    format!("{COLS}, b.z, o.text, n.text FROM {from} {TEXT_JOINS}")
 }
 
 // ------------------------------------------------------------------ rows --
@@ -262,10 +266,14 @@ impl Query {
     }
 
     fn matches(&self, row: &Row) -> bool {
+        matches!(self, Self::All) || self.matches_fields(row.haystack(), row.source(), row.note())
+    }
+
+    pub fn matches_fields(&self, text: &str, source: &str, note: &str) -> bool {
         match self {
             Query::All => true,
-            Query::Terms(terms) => terms.iter().all(|t| contains_ci(row.haystack(), t) || contains_ci(row.source(), t) || contains_ci(row.note(), t)),
-            Query::Regex(re) => re.is_match(row.haystack()) || re.is_match(row.source()) || re.is_match(row.note()),
+            Query::Terms(terms) => terms.iter().all(|t| contains_ci(text, t) || contains_ci(source, t) || contains_ci(note, t)),
+            Query::Regex(re) => re.is_match(text) || re.is_match(source) || re.is_match(note),
         }
     }
 
@@ -352,22 +360,30 @@ impl GroupMatcher {
     }
 
     fn matches(&self, row: &Row) -> bool {
-        let m = &row.meta;
+        self.matches_fields(&row.meta, || row.haystack())
+    }
+
+    /// Same membership as the popup, including its separate pin groups.
+    pub fn contains(&self, m: &ItemMeta, text: &str) -> bool {
+        (self.all || self.pins() || !m.pinned) && self.matches_fields(m, || text)
+    }
+
+    fn matches_fields<'a>(&self, m: &ItemMeta, text: impl Fn() -> &'a str) -> bool {
         if self.kind.is_some_and(|k| k != m.kind) || (self.pinned && !m.pinned) || self.board.is_some_and(|b| b != m.board) {
             return false;
         }
-        let src = row.source();
+        let src = m.source.as_deref().unwrap_or("");
         let any = |rs: &[regex_lite::Regex], s: &str| rs.iter().any(|r| r.is_match(s));
         (self.apps.is_empty() || any(&self.apps, src))
             && !(!src.is_empty() && any(&self.exclude_apps, src))
-            && (self.patterns.is_empty() || any(&self.patterns, row.haystack()))
-            && !any(&self.exclude, row.haystack())
+            && (self.patterns.is_empty() || any(&self.patterns, text()))
+            && (self.exclude.is_empty() || !any(&self.exclude, text()))
     }
 }
 
 /// One page of a listing.
-pub struct Page {
-    pub items: Vec<ItemMeta>,
+pub struct Page<T = ItemMeta> {
+    pub items: Vec<T>,
     /// Pass as `before` to continue; `None` = nothing more.
     pub next: Option<u64>,
 }
@@ -508,7 +524,7 @@ impl Store {
             }
         }
         let (board, ocr) = match old {
-            Some((id, _, board)) => (board, self.ocr_of(id)?),
+            Some((id, _, board)) => (board, self.ocr(id)?),
             None => (0, None),
         };
         let created = now_secs().max((max >> ID_SHIFT) as i64);
@@ -631,7 +647,9 @@ impl Store {
         Ok(vec![(row.meta.hash, at)])
     }
 
-    fn ocr_of(&self, id: u64) -> R<Option<String>> {
+    /// Complete recognition result, including an empty string for a processed
+    /// image with no text. Unlike list previews this has no character cap.
+    pub fn ocr(&self, id: u64) -> R<Option<String>> {
         self.db.query_row("SELECT text FROM ocr WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)
     }
 
@@ -779,6 +797,90 @@ impl Store {
         };
         let m = GroupMatcher::new(&rule).ok();
         self.list_group(query, m.as_ref(), None, limit).items
+    }
+
+    /// Inspect a single item under the same projection as a page. PNG bytes
+    /// are separate so clients can request OCR without loading the image.
+    pub fn query_item<T>(&self, id: u64, project: impl FnOnce(&ItemMeta, &str) -> Option<T>) -> R<Option<T>> {
+        let Some(mut row) = self.rows_by_ids(&[id], false)?.pop() else { return Ok(None) };
+        match row.meta.kind {
+            Kind::Image => row.meta.ocr = self.ocr(id)?,
+            Kind::Text => row.z = self.text_body(id)?,
+        }
+        Ok(project(&row.meta, row.haystack()))
+    }
+
+    /// Project matching rows while their full text or OCR is available. A
+    /// rejected row consumes no page slot. Stream rows so even a counts-only
+    /// projection need not keep large bodies in memory.
+    pub fn query_items<T>(
+        &self,
+        f: &QueryFilter,
+        groups: &Groups,
+        mut project: impl FnMut(&ItemMeta, &str) -> Option<T>,
+    ) -> R<Page<T>> {
+        let query = Query::parse(&f.query, f.regex)?;
+        let group = f.group.as_ref().map(|name| {
+            let i = groups.list.iter().position(|g| g.named(name)).ok_or("unknown group")?;
+            GroupMatcher::new(&groups.rule(i)).map_err(|_| "invalid group rule")
+        }).transpose()?;
+        let source = f.source.as_ref().map(|s| s.to_lowercase());
+        let bound = |t: i64| t.max(0).saturating_mul(1 << ID_SHIFT);
+        let low = bound(f.since.unwrap_or(0));
+        let end = f.until.map_or(i64::MAX, |t| bound(t.saturating_add(1)));
+        let high = end.min(f.before_id.unwrap_or(u64::MAX).min(i64::MAX as u64) as i64);
+        let mut page = Page { items: Vec::new(), next: None };
+        if low >= high || f.limit == 0 {
+            return Ok(page);
+        }
+
+        // One indexed trigram honours both rowid bounds. Verify the complete
+        // query in Rust, as in collect(). Do not load PNGs in this walk.
+        let (mut sql, term) = if let Some(terms) = query.fts() {
+            let sql = select_text("fts CROSS JOIN items i ON i.id = fts.rowid");
+            let term = self.rarest(&terms, (high as u64).min(self.max_id()? + 1))?;
+            (sql + " WHERE fts.rowid >= ?1 AND fts.rowid < ?2 AND fts MATCH ?3", Some(term))
+        } else {
+            (select(true) + " WHERE i.id >= ?1 AND i.id < ?2", None)
+        };
+        match f.kind {
+            Some(Kind::Text) => sql.push_str(" AND i.kind = 0"),
+            Some(Kind::Image) => sql.push_str(" AND i.kind = 1"),
+            None => {}
+        }
+        if f.pinned_only || group.as_ref().is_some_and(GroupMatcher::pins) {
+            sql.push_str(" AND i.pinned != 0");
+        }
+        sql.push_str(if term.is_some() { " ORDER BY fts.rowid DESC" } else { " ORDER BY i.id DESC" });
+        let deadline = Instant::now() + SEARCH_BUDGET;
+        let mut stmt = self.db.prepare_cached(&sql).map_err(e)?;
+        let mut rows = match term {
+            Some(t) => stmt.query(params![low, high, t]),
+            None => stmt.query(params![low, high]),
+        }.map_err(e)?;
+        let mut last_hit = None;
+        while let Some(r) = rows.next().map_err(e)? {
+            let row = Row::read(r, true).map_err(e)?;
+            let m = &row.meta;
+            if source.as_ref().is_none_or(|s| contains_ci(row.source(), s))
+                && group.as_ref().is_none_or(|g| g.contains(m, row.haystack()))
+                && query.matches(&row)
+                && let Some(item) = project(m, row.haystack())
+            {
+                if page.items.len() == f.limit as usize {
+                    // The next visible item has not yet been emitted.
+                    page.next = last_hit;
+                    break;
+                }
+                page.items.push(item);
+                last_hit = Some(m.id);
+            }
+            if Instant::now() >= deadline {
+                page.next = Some(m.id);
+                break;
+            }
+        }
+        Ok(page)
     }
 
     /// Items of a group (`None` = all), newest first. Pinned items show in
@@ -1199,9 +1301,12 @@ impl Store {
             let png: Option<Vec<u8>> = self.db.query_row("SELECT png FROM blob WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)?;
             Ok(png.map(|png| Content::Image { png, width, height }))
         } else {
-            let z: Option<Vec<u8>> = self.db.query_row("SELECT z FROM body WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)?;
-            Ok(z.map(|z| Content::Text(decode(&z))))
+            Ok(self.text_body(id)?.map(|z| Content::Text(decode(&z))))
         }
+    }
+
+    fn text_body(&self, id: u64) -> R<Option<Vec<u8>>> {
+        self.db.query_row("SELECT z FROM body WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)
     }
 
     pub fn source(&self, id: u64) -> Option<String> {

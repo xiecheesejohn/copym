@@ -27,7 +27,7 @@ copym 是一个剪贴板历史管理器，支持 Linux、Windows、macOS 和安�
 | Linux | `copym-*-linux-x86_64.tar.gz` | 把 `copym` 放到 `~/.local/bin` 运行一次 |
 | 安卓 | `copym-*-android-arm64-v8a.apk` | 直接安装（老手机选 `armeabi-v7a`，不确定选 `universal`） |
 
-开机自动启动：在设置里打开（弹窗中按 `Ctrl+,`，macOS 按 `⌘,`），或者运行 `copym autostart on`。
+桌面端登录时自动启动：在弹窗中按 `Space` 再按 `a`，打开开关后按 `Ctrl+S` 或 `ZZ` 保存。也可运行 `copym autostart on`（关闭用 `off`）。macOS 请先将 copym.app 拖入「应用程序」并从那里打开。Linux 使用 XDG 自启，若窗口管理器不支持，请在其配置中启动 `copym daemon`（如 Hyprland 的 `exec-once = copym daemon`）。
 
 ### 基本用法
 
@@ -53,11 +53,17 @@ copym 是一个剪贴板历史管理器，支持 Linux、Windows、macOS 和安�
 | `m` + 字母 | 放进对应的固定分组 |
 | `'` + 字母、`Tab`、`Ctrl+1…9` | 切换分组 |
 | `o` | 打开链接或文件路径 |
-| `l` | 进入详情：`j`/`k` 滚动，`/` 只在详情里搜索，`n`/`N` 跳转，`h`/`Esc` 返回 |
-| `l`（图片）/ 点击图片 | 放大查看：滚轮或 `+` `-` 缩放，拖动或 `hjkl` 移动，`0` 适应窗口，`1` 原始大小，双击切换，`q`/`Esc` 关闭（安卓：点击图片后双指缩放、双击放大） |
+| `l` / `→` | 进入文本详情或图片文字详情，图片无文字时放大 |
+| `t` / `T` | 在列表或放大视图中查看 / 复制完整图中文字，点击文字也能进入详情 |
+| `z` / 点击图片 | 放大图片，滚轮或 `+` `-` 缩放，拖动或 `hjkl` 移动，`0` 适应窗口，`1` 原始大小，双击切换，`q`/`Esc` 关闭（安卓支持双指缩放和双击放大） |
+| `[` / `]`，`K` / `J` | 详情或放大视图中切换上 / 下一张图片，或上 / 下一条任意内容。翻图也可用 `Alt+↑/↓`、`Ctrl+PageUp/PageDown`，放大时可直接用 `PageUp/PageDown` |
+| 详情 `j k`、`d u`、`f b` | 按行、半页、整页移动，支持计数。`gg` / `G` / `12G` 跳行，`/` 查找，`n` / `N` 跳转 |
+| 详情 `v` / `V` / `Ctrl+A` | 按字符、整行或全选，也可拖选或 Shift+点击。`h l` 逐字，`0 ^ $` 定位行首、首个非空字符、行尾，`w b e` 按词移动。非字符选择时行首的 `b` 和行选时的 `b` 向上翻页，`Ctrl+B` 始终向上翻页 |
+| 详情 `y` / `Ctrl+C`、`yy`、`Y` | 复制选区、当前行、全文到剪贴板历史，留在详情。`p` 或回车复制并粘贴选区（未选择时粘贴全文）后关闭弹窗。`Esc` 先取消选择，再返回列表 |
 | `e` | 编辑备注（搜索时也会搜备注） |
 | `E` | 编辑内容：保存后条目留在原位，固定和备注不变；⇧⏎ 保存并复制 |
-| `Space` | 操作菜单 |
+| `Space` | 操作菜单。按 `a` 打开自启设置。选中图片时，`t` / `T` 查看 / 复制图中文字，`A` 切换外观。其他条目用 `t` 切换外观 |
+| `Ctrl+,` | 打开设置 |
 | `:` | 命令，如 `:restart`、`:set bg=dark`、`:set lang=en` |
 | `?` | 查看全部按键和命令 |
 | `Esc` / `q` | 关闭弹窗 |
@@ -95,6 +101,8 @@ hotkey = "Ctrl+Alt+R"   # 在任何地方复制后按它，直接把这条放进
 
 ### 安卓
 
+要在重启或更新应用后恢复同步，在右上角菜单里先打开「后台保持同步」，再打开「开机自启」（默认关闭）。Android 15 及以上需在重启后点通知恢复同步。若未允许通知，直接打开 copym 即可。
+
 安卓系统不允许应用在后台读取剪贴板，所以手机上的用法是：
 - **电脑 → 手机**：配对后电脑上复制的内容自动出现在手机上，点一下就复制。
 - **手机 → 电脑**：复制后打开 copym 自动保存；或者在任意 App 里「分享 › 保存到 copym」；或者用通知栏快捷开关「保存剪贴板」。
@@ -122,6 +130,27 @@ copym pin-current 常用回复   # 把当前剪贴板放进固定分组
 copym restart | copym quit   # 重启 / 退出
 copym config             # 显示配置文件位置
 ```
+
+### JSON 查询与 MCP
+
+先启动 `copym daemon`，在「设置 › 隐私」打开「允许 Agent 访问」（`agent_access = true`）。新增筛选、`--json`、`get` 和 MCP 共用守护进程的权限检查。原有本地命令和弹窗仍按原方式访问历史。只给可信客户端配置以下 stdio 服务，如有需要将 `copym` 换成可执行文件的绝对路径。
+
+```json
+{"mcpServers":{"copym":{"command":"copym","args":["mcp"]}}}
+```
+
+```sh
+copym list 5 --json --type text --since 1h --source Code
+copym search -r '发票|收据' --json --type image --since 7d --limit 10
+copym list --json --group 固定 --pinned --until 2026-12-01T12:00:00+08:00
+copym get ID --json          # 或 --raw、--ocr、--save-image 新文件.png
+```
+
+时间范围含两端，未写时区按 UTC 计算。把 `next_before_id` 传给下一次查询的 `--before-id` 或 MCP 的 `before_id`，直到返回 `null`。扫描有时间预算，即使当前页为空也可能有下一页。
+
+- 默认关闭访问，开启后只读最近 7 天（`agent_max_age_days`，0 为不限）。`clipboard_latest`、`clipboard_search`、`clipboard_get`、`clipboard_groups` 共用这些限制。只有另行开启 `agent_allow_write` 才能使用 `clipboard_copy`。默认记录并按已有设置同步，传 `record: false` 可跳过记录。
+- `agent_exclude_groups`（名称或按键）、`agent_ignore_apps`（来源名称片段）、`agent_ignore_patterns`（正文、OCR、备注正则）均为字符串数组，默认空，不影响录制。配置改动下次调用生效。守护进程将调用摘要和返回、脱敏数量记入 `daemon.log`。
+- `agent_redact_secrets` 默认开启，遮盖常见密钥。图片默认只返回完整 OCR 和元数据。设置 `include_image: true` 可获取最长边 1536 像素的 PNG，加 `original_resolution: true` 可取原图。若 OCR 识别到密钥则不返回图片。识别可能遗漏敏感信息，请谨慎授权图片访问。
 
 ### 配置
 
@@ -166,7 +195,7 @@ Download from [Releases](https://github.com/xiecheesejohn/copym/releases/latest)
 | Linux | `copym-*-linux-x86_64.tar.gz` | Put `copym` in `~/.local/bin` and run it once |
 | Android | `copym-*-android-arm64-v8a.apk` | Install it (older phones: `armeabi-v7a`; not sure: `universal`) |
 
-Start at login: turn it on in the settings (`Ctrl+,` in the popup, `⌘,` on macOS) or run `copym autostart on`.
+On desktop, press `Space` then `a` in the popup, turn on "start at login" and save with `Ctrl+S` or `ZZ`. You can also run `copym autostart on` (or `off` to disable it). On macOS, drag copym.app into Applications and open it there first. On Linux, if your window manager skips XDG autostart, configure it to run `copym daemon` (e.g. `exec-once = copym daemon` in Hyprland).
 
 ### Basic use
 
@@ -192,11 +221,17 @@ Start at login: turn it on in the settings (`Ctrl+,` in the popup, `⌘,` on mac
 | `m` + letter | Put into that pin group |
 | `'` + letter, `Tab`, `Ctrl+1…9` | Switch group |
 | `o` | Open a link or path |
-| `l` | Into the detail: `j`/`k` scroll, `/` find in it, `n`/`N` jump, `h`/`Esc` back |
-| `l` (image) / click the image | Zoom in: wheel or `+` `-` zoom, drag or `hjkl` move, `0` fit, `1` actual size, double-click toggles, `q`/`Esc` close (Android: tap the image, then pinch or double-tap) |
+| `l` / `→` | Enter detail for text or recognized image text. Images without text open in zoom. |
+| `t` / `T` | In the list or zoom, view / copy all recognized image text. Clicking the text also opens detail. |
+| `z` / click the image | Zoom with the wheel or `+` `-`, pan by dragging or `hjkl`, `0` fit, `1` actual size, double-click toggles, `q`/`Esc` close (Android supports pinch and double-tap) |
+| `[` / `]`, `K` / `J` | In detail or zoom, previous / next image or previous / next item of any kind. Also use `Alt+↑/↓` or `Ctrl+PageUp/PageDown` for images, or just `PageUp/PageDown` in zoom. |
+| Detail `j k`, `d u`, `f b` | Move by line, half page or full page, with counts. Jump with `gg`, `G`, `12G`. Find with `/`, then `n` / `N`. |
+| Detail `v` / `V` / `Ctrl+A` | Select characters, whole lines or all. Drag or Shift-click also works. Use `h l` for characters, `0 ^ $` for line boundaries and `w b e` for words. At column one outside character selection, or in line selection, `b` pages up. `Ctrl+B` always pages up. |
+| Detail `y` / `Ctrl+C`, `yy`, `Y` | Copy the selection, current line or all to history and stay in detail. `p` or Enter records and pastes the selection (or all if unselected) and closes the popup. `Esc` clears the selection, then returns to the list. |
 | `e` | Edit the note (search finds notes too) |
 | `E` | Edit the text: the item keeps its place, pin and note; ⇧⏎ saves and copies |
-| `Space` | Action menu |
+| `Space` | Action menu. Press `a` for start at login. On images, `t` / `T` view / copy image text and `A` changes the theme. Otherwise `t` changes the theme. |
+| `Ctrl+,` | Open settings |
 | `:` | Commands such as `:restart`, `:set bg=dark`, `:set lang=zh` |
 | `?` | All keys and commands |
 | `Esc` / `q` | Close the popup |
@@ -234,6 +269,8 @@ Paired devices on the same LAN then connect by themselves and sync new copies in
 
 ### Android
 
+To resume sync after a reboot or app update, turn on "Keep syncing in the background" and then "Start on boot" (off by default) in the top-right menu. On Android 15 and later, tap the notification after rebooting to resume sync. If notifications are disabled, open copym.
+
 Android does not let apps read the clipboard in the background, so on the phone:
 - **Computer → phone**: after pairing, copies from the computer show up on the phone; tap one to copy it.
 - **Phone → computer**: open copym after copying and it saves the clipboard, or share from any app to "保存到 copym" (save to copym), or use the "保存剪贴板" (save clipboard) quick settings tile.
@@ -262,6 +299,27 @@ copym pin-current Replies  # pin the current clipboard into a pin group
 copym restart | copym quit
 copym config               # where the config file is
 ```
+
+### JSON queries and MCP
+
+Start `copym daemon` and enable **Settings › Privacy › Agent access** (`agent_access = true`). The daemon checks the same policy for new filters, `--json`, `get` and MCP. Existing local commands and the popup retain their usual access. Add this stdio server to trusted clients only. Use the absolute executable path if needed.
+
+```json
+{"mcpServers":{"copym":{"command":"copym","args":["mcp"]}}}
+```
+
+```sh
+copym list 5 --json --type text --since 1h --source Code
+copym search -r 'invoice|receipt' --json --type image --since 7d --limit 10
+copym list --json --group Pinned --pinned --until 2026-12-01T12:00:00Z
+copym get ID --json         # or --raw, --ocr, --save-image new-file.png
+```
+
+Time bounds are inclusive and default to UTC. Pass `next_before_id` as `--before-id` or MCP `before_id` until it is null. Even an empty page can have a cursor when the scan reaches its time budget.
+
+- Access defaults to off. Once enabled, `clipboard_latest`, `clipboard_search`, `clipboard_get` and `clipboard_groups` can read the last seven days (`agent_max_age_days`, 0 for unlimited). Enable `agent_allow_write` separately for `clipboard_copy`. Copies are recorded and may sync by default. Pass `record: false` to skip recording.
+- `agent_exclude_groups` (names or keys), `agent_ignore_apps` (source substrings) and `agent_ignore_patterns` (regexes on text, OCR and notes) are independent of capture settings. They default to empty string arrays. Changes apply on the next call. The daemon logs filter flags, result and redaction counts in `daemon.log`.
+- `agent_redact_secrets` defaults to true and masks common keys. Image details include full OCR. Request PNG pixels with `include_image: true` (longest edge up to 1536px) and optionally `original_resolution: true`. If OCR detects a secret, the image is withheld. OCR and masking can miss sensitive information.
 
 ### Configuration
 

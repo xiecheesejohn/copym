@@ -232,6 +232,15 @@ impl Groups {
 }
 
 impl GroupDef {
+    /// A saved reference must survive a change of UI language.
+    pub fn named(&self, name_or_key: &str) -> bool {
+        let s = name_or_key.trim();
+        !s.is_empty() && (self.name.eq_ignore_ascii_case(s) || self.key == s
+            || BUILT_IN.iter().any(|(zh, en)| {
+                (self.name == *zh || self.name == *en) && (s == *zh || s.eq_ignore_ascii_case(en))
+            }))
+    }
+
     fn base_rule(&self) -> GroupRule {
         GroupRule {
             kind: match self.kind.as_str() {

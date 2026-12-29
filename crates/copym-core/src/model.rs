@@ -25,11 +25,14 @@ impl Content {
         }
     }
 
+    pub fn text_hash(text: &str) -> u64 {
+        xxhash_rust::xxh3::xxh3_64_with_seed(text.as_bytes(), 1)
+    }
+
     pub fn hash(&self) -> u64 {
-        use xxhash_rust::xxh3::xxh3_64_with_seed;
         match self {
-            Content::Text(t) => xxh3_64_with_seed(t.as_bytes(), 1),
-            Content::Image { png, .. } => xxh3_64_with_seed(png, 2),
+            Content::Text(t) => Self::text_hash(t),
+            Content::Image { png, .. } => xxhash_rust::xxh3::xxh3_64_with_seed(png, 2),
         }
     }
 }
@@ -57,7 +60,7 @@ pub struct ItemMeta {
     pub pinned: bool,
     pub source: Option<String>,
     pub hash: u64,
-    /// Text recognized in an image (None = not processed yet / not an image).
+    /// OCR preview (None = not processed yet / not an image). Use GetOcr for the full text.
     pub ocr: Option<String>,
     /// Pin group the item is in (`GroupDef::board`); 0 = not pinned.
     pub board: u32,
@@ -71,6 +74,32 @@ pub enum Filter {
     Text,
     Image,
     Pinned,
+}
+
+/// Newest first. Time bounds include the whole Unix second, while the cursor
+/// excludes the last id of the previous page. A missing kind means either.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueryFilter {
+    pub query: String,
+    pub regex: bool,
+    pub kind: Option<Kind>,
+    pub group: Option<String>,
+    pub pinned_only: bool,
+    pub source: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub limit: u32,
+    pub before_id: Option<u64>,
+}
+
+impl Default for QueryFilter {
+    fn default() -> Self {
+        Self {
+            query: String::new(), regex: false, kind: None, group: None,
+            pinned_only: false, source: None, since: None, until: None,
+            limit: 20, before_id: None,
+        }
+    }
 }
 
 /// Rules of a history group (a saved filter). Every set condition must hold.
@@ -90,6 +119,14 @@ pub struct GroupRule {
     pub exclude_apps: Vec<String>,
     /// Only items in this pin group.
     pub board: Option<u32>,
+}
+
+/// Popup details have the same local access as Get. The enhanced CLI must
+/// apply the same privacy policy and audit as MCP, even for OCR alone.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum OcrAccess {
+    Agent,
+    Popup,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -162,6 +199,13 @@ pub enum Request {
     QingjianUnpair { id: String },
     /// Fetch what the paired Qingjian devices have now.
     QingjianSync,
+    // Keep these at the end: postcard encodes variants by ordinal.
+    QueryItems { filter: QueryFilter, include_full_text: bool },
+    /// Full text recognized in an image, without the preview length limit.
+    GetOcr { id: u64, access: OcrAccess },
+    AgentGet { id: u64, offset_chars: u64, max_chars: u64, include_image: bool },
+    AgentGroups,
+    AgentCopy { text: String, record: bool },
 }
 
 /// A release newer than the running build.
@@ -206,6 +250,10 @@ pub enum Response {
     Queue { left: u32, total: u32, hotkey: String },
     /// A structure owned by another crate, as JSON.
     Json(String),
+    /// Sanitized agent output. Keep the optional image binary on the socket.
+    Agent { json: String, png: Option<Vec<u8>> },
+    /// None while pending, Some("") when no text was recognized.
+    Ocr(Option<String>),
 }
 
 pub fn now_secs() -> i64 {

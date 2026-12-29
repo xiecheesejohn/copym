@@ -21,6 +21,70 @@ fn q(s: &str) -> Query {
 }
 
 #[test]
+fn bounded_filtered_pages() {
+    let mut store = Store::open(Path::new(":memory:"), 50).unwrap();
+    let groups = Groups::default();
+    let mut add = |s: &str, t: i64, source: &str| {
+        store.insert_synced(Content::Text(s.into()), Some(source.into()), t).unwrap().unwrap()
+    };
+    add("invoice past", 9, "Editor");
+    let a = add("invoice first", 10, "Editor");
+    let b = add("invoice second", 10, "My Editor");
+    add("invoice wrong app", 11, "Browser");
+    let c = add("invoice third", 12, "Editor");
+    add("invoice future", 13, "Editor");
+    for id in [a, b, c] {
+        store.set_pin(id, 1).unwrap();
+    }
+    let mut f = QueryFilter {
+        query: "INVOICE".into(), kind: Some(Kind::Text), source: Some("diT".into()),
+        since: Some(10), until: Some(12), limit: 2, ..Default::default()
+    };
+    let page = |f: &QueryFilter| store.query_items(f, &groups, |m, _| Some(m.id)).unwrap();
+    let first = page(&f);
+    assert_eq!(first.items, [c, a.max(b)]);
+    assert_eq!(first.next, Some(a.max(b)));
+    f.before_id = first.next;
+    let second = page(&f);
+    assert_eq!(second.items, [a.min(b)]);
+    assert_eq!(second.next, None);
+    f.before_id = None;
+    f.pinned_only = true;
+    f.group = Some("0".into());
+    f.regex = true;
+    f.query = "^invoice (first|third)$".into();
+    assert_eq!(page(&f).items, [c, a]);
+    f.group = Some("Pinned".into());
+    assert_eq!(page(&f).items, [c, a]);
+    f.kind = Some(Kind::Image);
+    assert!(page(&f).items.is_empty());
+    f.kind = None;
+    f.until = Some(9);
+    assert!(page(&f).items.is_empty());
+    f.since = None;
+    f.until = Some(i64::MAX);
+    f.before_id = Some(u64::MAX);
+    assert_eq!(page(&f).items, [c, a]);
+    f.group = Some("missing".into());
+    assert!(store.query_items(&f, &groups, |_, _| Some(())).is_err());
+}
+
+#[test]
+fn complete_ocr_and_query_projection() {
+    let mut store = Store::open(Path::new(":memory:"), 10).unwrap();
+    let png = imgutil::encode_png(1, 1, &[255; 4]).unwrap();
+    let id = store.insert(Content::Image { png, width: 1, height: 1 }, None).unwrap();
+    assert_eq!(store.ocr(id).unwrap(), None);
+    let text = "图".repeat(OCR_VIEW_CHARS + 10) + " invoice";
+    store.set_ocr(store.hash_of(id).unwrap(), text.clone()).unwrap();
+    assert_eq!(store.ocr(id).unwrap().as_ref(), Some(&text));
+    assert_eq!(store.list(&Query::All, Filter::Image, 1)[0].ocr.as_ref().unwrap().chars().count(), OCR_VIEW_CHARS);
+    let filter = QueryFilter { query: "invoice".into(), kind: Some(Kind::Image), ..Default::default() };
+    let page = store.query_items(&filter, &Groups::default(), |m, s| Some((m.id, s.to_owned()))).unwrap();
+    assert_eq!(page.items, [(id, text)]);
+}
+
+#[test]
 fn insert_dedup_evict_search() {
     let p = tmp("basic");
     let mut s = Store::open(&p, 3).unwrap();
@@ -93,6 +157,27 @@ fn groups_by_rules() {
     assert_eq!(s.group_counts(&q(""), &groups).counts, vec![Some(1), Some(1), None]);
     assert_eq!(s.group_counts(&q("example"), &groups).counts, vec![Some(1), Some(0), None]);
     assert!(GroupMatcher::new(&GroupRule { patterns: vec!["(".into()], ..Default::default() }).is_err());
+    drop(s);
+    rm(&p);
+}
+
+#[test]
+fn ocr_keeps_the_full_text_beyond_the_list_preview() {
+    let p = tmp("full-ocr");
+    let mut s = Store::open(&p, 10).unwrap();
+    let png = imgutil::encode_png(2, 2, &[255; 16]).unwrap();
+    let img = Content::Image { png, width: 2, height: 2 };
+    let id = s.insert(img.clone(), None).unwrap();
+    assert_eq!(s.ocr(id).unwrap(), None);
+    let prefix = "字".repeat(OCR_VIEW_CHARS);
+    let full = format!("{prefix}末尾\nEnglish 42!");
+    s.set_ocr(img.hash(), full.clone()).unwrap();
+    assert_eq!(s.list(&q(""), Filter::Image, 1)[0].ocr.as_ref(), Some(&prefix));
+    assert_eq!(s.ocr(id).unwrap().as_ref(), Some(&full));
+    let moved = s.insert(img.clone(), None).unwrap();
+    assert_eq!(s.ocr(moved).unwrap(), Some(full));
+    s.set_ocr(img.hash(), String::new()).unwrap();
+    assert_eq!(s.ocr(moved).unwrap().as_deref(), Some(""));
     drop(s);
     rm(&p);
 }

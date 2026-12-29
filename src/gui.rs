@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::groups::{self, GroupDef, Groups};
 use crate::imgutil;
 use crate::ipc::Client;
-use crate::model::{now_secs, Content, GroupRule, ItemMeta, Kind, Request, Response, SyncInfo};
+use crate::model::{now_secs, Content, GroupRule, ItemMeta, Kind, OcrAccess, Request, Response, SyncInfo};
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key,
     Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, TextFormat, TextureHandle, TextureOptions,
@@ -25,7 +25,7 @@ mod settings;
 mod vim;
 use vim::Mode;
 mod detail;
-use detail::DetailView;
+use detail::{Browse, DetailTarget, DetailView};
 mod edit;
 mod multi;
 mod snippet;
@@ -240,9 +240,7 @@ fn open_window(
                 app.actions = Some(0);
             }
             if let Some(section) = open.strip_prefix("settings") {
-                let mut st = Settings::new(&app.cfg, app.autostart);
-                st.section = section.trim_start_matches(':').parse().unwrap_or(0);
-                app.settings = Some(st);
+                app.open_settings().section = section.trim_start_matches(':').parse().unwrap_or(0);
             }
             if open == "groups" {
                 app.editor = Some(Editor::new(&app.groups, app.group));
@@ -596,16 +594,21 @@ fn color32(c: [u8; 4]) -> Color32 {
 
 /// Prepared content of the selected item for the preview pane.
 enum Detail {
-    Text { kind: TextKind, body: String },
-    Image { tex: Option<TextureHandle> },
+    Text { kind: TextKind, body: String, original: Option<String> },
+    Image { tex: Option<TextureHandle>, ocr: Option<String> },
     Missing,
 }
 
 // -------------------------------------------------------------------- app --
 
+#[cfg(test)]
+type TestRequest = Box<dyn FnMut(&Request) -> Response + Send>;
+
 struct App {
     cfg: Config,
     client: Option<Client>,
+    #[cfg(test)]
+    test_request: Option<TestRequest>,
     error: Option<String>,
     notice: Option<(String, Instant)>,
     query: String,
@@ -621,11 +624,11 @@ struct App {
     selected: usize,
     dirty: bool,
     paused: bool,
-    autostart: bool,
     thumbs: HashMap<u64, Option<TextureHandle>>,
     detail: Option<(u64, Detail)>,
     /// Keyboard / find state of the detail pane.
     dview: DetailView,
+    pending_page: Option<detail::PendingPage>,
     /// Note being edited.
     note_edit: Option<NoteEdit>,
     /// Full-window image viewer.
@@ -708,6 +711,8 @@ enum Line {
 enum Act {
     Paste,
     Copy,
+    ViewOcr,
+    CopyOcr,
     Pin,
     PinTo(u32),
     Note,
@@ -732,6 +737,7 @@ enum Act {
     CheckUpdate,
     OpenUpdate(String),
     Settings,
+    Autostart,
     Restart,
     Quit,
 }
@@ -802,12 +808,14 @@ enum Action {
 }
 
 impl App {
-    fn new(cfg: Config, after: Arc<Mutex<AfterClose>>, close_req: Arc<AtomicBool>) -> Self {
+    fn initial(cfg: Config, after: Arc<Mutex<AfterClose>>, close_req: Arc<AtomicBool>) -> Self {
         let (groups, groups_error) = groups::load();
         let group = groups.default_index();
         let mut app = Self {
             cfg,
             client: None,
+            #[cfg(test)]
+            test_request: None,
             error: None,
             notice: None,
             query: String::new(),
@@ -821,10 +829,10 @@ impl App {
             selected: 0,
             dirty: true,
             paused: false,
-            autostart: crate::autostart::is_enabled(),
             thumbs: HashMap::new(),
             detail: None,
             dview: DetailView::default(),
+            pending_page: None,
             note_edit: None,
             zoom: None,
             zoom_req: false,
@@ -873,6 +881,11 @@ impl App {
             hidden: false,
         };
         app.search_mode = app.cfg.popup_focus == "search" && !app.is_pin_group(app.group);
+        app
+    }
+
+    fn new(cfg: Config, after: Arc<Mutex<AfterClose>>, close_req: Arc<AtomicBool>) -> Self {
+        let mut app = Self::initial(cfg, after, close_req);
         app.connect();
         if let Some(Response::Status { paused, ocr, .. }) = app.req(&Request::Status) {
             app.paused = paused;
@@ -899,6 +912,10 @@ impl App {
     }
 
     fn req(&mut self, r: &Request) -> Option<Response> {
+        #[cfg(test)]
+        if let Some(request) = &mut self.test_request {
+            return Some(request(r));
+        }
         if self.client.is_none() {
             self.connect();
         }
@@ -921,15 +938,28 @@ impl App {
         self.notice = Some((msg.into(), Instant::now()));
     }
 
-    fn refresh(&mut self) {
-        self.dirty = false;
+    fn page_request(&self, before: Option<u64>, limit: u32) -> Request {
         let rule = self.groups.rule(self.group);
         let group = (rule != GroupRule::default()).then_some(rule);
-        let req = Request::ListGroup { query: self.query.clone(), regex: self.regex, group, before: None, limit: PAGE };
+        Request::ListGroup { query: self.query.clone(), regex: self.regex, group, before, limit }
+    }
+
+    fn refresh(&mut self) {
+        self.dirty = false;
+        self.pending_page = None;
+        let req = self.page_request(None, PAGE);
         self.search_error = None;
         self.next = None;
         match self.req(&req) {
             Some(Response::Page { items, next }) => {
+                // The same image may have finished recognition since the
+                // previous list request. Drop any index into the old preview.
+                if let (Some(old), Some(new)) = (self.items.get(self.selected), items.get(self.selected))
+                    && old.id == new.id && old.ocr != new.ocr && !self.dview.focused
+                {
+                    self.dview.reset(new);
+                    self.detail = None;
+                }
                 self.items = items;
                 self.next = next;
                 self.selected = self.selected.min(self.items.len().saturating_sub(1));
@@ -943,6 +973,10 @@ impl App {
             }
             _ => {}
         }
+        self.refresh_counts();
+    }
+
+    fn refresh_counts(&mut self) {
         let counts = Request::GroupCounts { query: self.query.clone(), regex: self.regex, groups: self.groups.rules() };
         match self.req(&counts) {
             Some(Response::GroupCounts { counts, more }) => {
@@ -962,23 +996,25 @@ impl App {
     /// in) or the cursor / scroll position nears the end.
     fn load_more(&mut self, ctx: &egui::Context) {
         let Some(before) = self.next else { return };
-        let near_end = self.selected + 50 >= self.items.len()
+        let near_end = self.pending_page.is_some() || self.selected + 50 >= self.items.len()
             || (self.view_height > 0.0 && self.scroll_offset + self.view_height * 2.0 >= self.list_height);
         if self.items.len() >= PAGE as usize && !near_end {
             return;
         }
-        let rule = self.groups.rule(self.group);
-        let group = (rule != GroupRule::default()).then_some(rule);
-        let req = Request::ListGroup { query: self.query.clone(), regex: self.regex, group, before: Some(before), limit: PAGE };
+        let req = self.page_request(Some(before), PAGE);
         match self.req(&req) {
             Some(Response::Page { items, next }) => {
                 let known: std::collections::HashSet<u64> = self.items.iter().map(|m| m.id).collect();
                 self.items.extend(items.into_iter().filter(|m| !known.contains(&m.id)));
-                self.next = next;
+                self.next = next.filter(|&n| n != before);
                 self.layout_list();
+                self.resume_browse(ctx);
                 ctx.request_repaint();
             }
-            _ => self.next = None,
+            _ => {
+                self.next = None;
+                self.pending_page = None;
+            }
         }
     }
 
@@ -1027,6 +1063,7 @@ impl App {
     fn set_group(&mut self, i: usize) {
         if i < self.groups.list.len() && i != self.group {
             let was_pin = self.is_pin_group(self.group);
+            self.dview.leave();
             self.group = i;
             self.selected = 0;
             self.dirty = true;
@@ -1066,14 +1103,18 @@ impl App {
     /// Full content of an item, prepared for display (cached for the selection).
     fn detail(&mut self, ctx: &egui::Context, id: u64) -> &Detail {
         if self.detail.as_ref().is_none_or(|(d, _)| *d != id) {
+            if self.dview.id == id {
+                // An edit can change the text without changing the item ID.
+                self.dview = DetailView::default();
+            }
             let d = match self.req(&Request::Get { id }) {
                 Some(Response::Content(Some(Content::Text(t)))) => {
                     let kind = classify(&t, true);
-                    let body = match kind {
-                        TextKind::Json => kinds::pretty_json(&t).unwrap_or(t),
-                        _ => t,
-                    };
-                    Detail::Text { kind, body }
+                    let pretty = (kind == TextKind::Json).then(|| kinds::pretty_json(&t)).flatten();
+                    match pretty {
+                        Some(body) => Detail::Text { kind, body, original: Some(t) },
+                        None => Detail::Text { kind, body: t, original: None },
+                    }
                 }
                 Some(Response::Content(Some(Content::Image { png, .. }))) => {
                     let tex = imgutil::decode_png(&png).map(|(w, h, rgba)| {
@@ -1085,7 +1126,7 @@ impl App {
                         let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                         ctx.load_texture(format!("full-{id}"), img, TextureOptions::LINEAR)
                     });
-                    Detail::Image { tex }
+                    Detail::Image { tex, ocr: None }
                 }
                 _ => Detail::Missing,
             };
@@ -1223,7 +1264,11 @@ impl App {
             rows.push(PanelRow::Title(title));
             rows.push(act(Act::Paste, ic::CLIPBOARD_PASTE, t!("粘贴到当前窗口", "paste to the active window").into(), "p"));
             rows.push(act(Act::Copy, ic::COPY, t!("复制到剪贴板", "yank to clipboard").into(), "y"));
-            if let Some((id, Detail::Text { kind, body })) = &self.detail {
+            if m.kind == Kind::Image {
+                rows.push(act(Act::ViewOcr, ic::TYPE, t!("查看图中文字", "view image text").into(), "t"));
+                rows.push(act(Act::CopyOcr, ic::COPY, t!("复制图中文字", "copy image text").into(), "T"));
+            }
+            if let Some((id, Detail::Text { kind, body, .. })) = &self.detail {
                 if *id == m.id {
                     match kind {
                         TextKind::Url => rows.push(act(Act::OpenUrl(body.trim().into()), ic::EXTERNAL_LINK, t!("在浏览器中打开", "open in browser").into(), "o")),
@@ -1268,7 +1313,9 @@ impl App {
             "dark" => (ic::MOON, t!("外观：深色", "appearance: dark")),
             _ => (ic::SUN_MOON, t!("外观：跟随系统", "appearance: system")),
         };
-        rows.push(act(Act::Theme, theme_icon, theme_label.into(), "t"));
+        let theme_key = if self.items.get(self.selected).is_some_and(|m| m.kind == Kind::Image) { "A" } else { "t" };
+        rows.push(act(Act::Theme, theme_icon, theme_label.into(), theme_key));
+        rows.push(act(Act::Autostart, ic::POWER, t!("登录时自动启动…", "start at login…").into(), "a"));
         rows.push(act(Act::Sync, ic::WIFI, t!("局域网同步…", "LAN sync…").into(), "s"));
         rows.push(act(Act::Groups, ic::LAYERS, t!("管理分组…", "manage groups…").into(), "g"));
         rows.push(act(Act::Settings, ic::SETTINGS, t!("设置…", "settings…").into(), ","));
@@ -1350,6 +1397,8 @@ impl App {
         match act {
             Act::Paste => return Some(Action::Activate(self.selected, true)),
             Act::Copy => return Some(Action::Activate(self.selected, false)),
+            Act::ViewOcr => self.focus_ocr(_ctx),
+            Act::CopyOcr => self.copy_ocr(_ctx),
             Act::Quit => self.pending_quit = true,
             Act::Restart => self.pending_restart = true,
             Act::Pin => return Some(Action::Pin(self.selected)),
@@ -1427,7 +1476,10 @@ impl App {
                     self.notify(t!("正在检查更新…", "checking for updates…"));
                 }
             }
-            Act::Settings => self.open_settings(),
+            Act::Settings => {
+                self.open_settings();
+            }
+            Act::Autostart => self.open_settings().focus_autostart = true,
         }
         None
     }
@@ -1477,6 +1529,7 @@ impl App {
                 r.surrender_focus();
             }
             if r.has_focus() || r.clicked() {
+                self.dview.leave();
                 self.search_mode = true;
             }
             if self.search_mode && !self.sync_open && self.editor.is_none() && self.settings.is_none() && self.actions.is_none() {
@@ -1755,12 +1808,14 @@ impl App {
                             } else {
                                 self.selected = i;
                             }
-                            self.dview.focused = false;
+                            self.dview.leave();
+                            self.pending_page = None;
                         }
                         if resp.double_clicked() && !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
                             action = Some(Action::Activate(i, self.cfg.paste_on_enter));
                         }
                         if resp.secondary_clicked() {
+                            self.dview.leave();
                             self.selected = i;
                             self.actions = Some(0);
                         }
@@ -1811,13 +1866,19 @@ impl App {
 
     /// Detail pane: content on top, metadata table below (Raycast style).
     fn preview(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        let Some(meta) = self.items.get(self.selected).cloned() else { return };
+        let Some(meta) = self.items.get(self.selected).cloned() else {
+            self.dview.leave();
+            return;
+        };
         let ctx = ui.ctx().clone();
         let kind = match self.detail(&ctx, meta.id) {
             Detail::Text { kind, .. } => *kind,
             Detail::Image { .. } => TextKind::Image,
             Detail::Missing => TextKind::Plain,
         };
+        if self.dview.id != meta.id {
+            self.dview.reset(&meta);
+        }
         let mut rows: Vec<(&str, String)> = vec![(t!("类型", "type"), kind.label().to_string()), (t!("来源", "source"), meta.source.clone().unwrap_or_else(|| t!("本机", "this device").into()))];
         rows.push(match meta.kind {
             Kind::Text => (t!("内容", "content"), tf!("{} 字符 · {} 行", "{} chars · {} lines", meta.chars, meta.lines)),
@@ -1840,7 +1901,7 @@ impl App {
                 ui.set_min_size(body);
                 ui.set_max_height(body.y);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                if let Some(n) = &meta.note {
+                if let Some(n) = meta.note.as_ref().filter(|_| !(self.dview.focused && meta.kind == Kind::Image)) {
                     egui::Frame::new().fill(pal.tint(TextKind::Json).gamma_multiply(0.12)).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
@@ -1850,12 +1911,14 @@ impl App {
                         });
                     });
                 }
+                let preview = ui.available_rect_before_wrap();
                 self.preview_body(ui, pal, &meta, kind);
+                if matches!(kind, TextKind::Color | TextKind::Url | TextKind::Path) && !self.dview.focused
+                    && ui.input(|i| i.pointer.primary_clicked()) && ui.rect_contains_pointer(preview)
+                {
+                    self.focus_detail(&ctx);
+                }
             });
-            let body_rect = Rect::from_min_size(ui.min_rect().min, body);
-            if meta.kind == Kind::Text && ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(body_rect) && !self.dview.focused {
-                self.focus_detail(&ctx);
-            }
             if !show_meta {
                 return;
             }
@@ -1882,50 +1945,61 @@ impl App {
             Detail::Missing => {
                 ui.label(RichText::new(t!("无法读取内容", "cannot read the content")).color(pal.danger));
             }
-            Detail::Image { tex } => {
-                let ocr_text = meta.ocr.clone().filter(|t| !t.trim().is_empty());
+            Detail::Image { tex, ocr } => {
+                let focused = self.dview.focused;
+                let text = if focused { ocr.as_deref() } else { ocr.as_deref().or(meta.ocr.as_deref()) };
+                let text = text.filter(|s| !s.trim().is_empty());
                 let full = ui.available_size();
-                let img_h = if ocr_text.is_some() { (full.y * 0.66).floor() } else { full.y - 28.0 };
+                let img_h = if focused {
+                    (full.y * 0.25 - 28.0).clamp(32.0, 90.0)
+                } else {
+                    (full.y * 0.60).min(full.y - 60.0).max(20.0)
+                };
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(full.x, img_h), Sense::click());
+                if resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+                    self.zoom_req = true;
+                }
                 if let Some(tex) = tex {
                     let ts = tex.size_vec2();
                     let s = (full.x / ts.x).min(img_h / ts.y).min(1.0);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(full.x, img_h), Sense::click());
                     let img = Rect::from_center_size(r.center(), ts * s);
-                    if resp.hover_pos().is_some_and(|p| img.contains(p)) {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
-                        if resp.clicked() {
-                            self.zoom_req = true;
-                        }
-                    }
-                    // checkerboard for transparent images
                     paint_checker(ui.painter(), img, pal);
                     egui::Image::from_texture((tex.id(), img.size())).corner_radius(6).paint_at(ui, img);
                 }
-                match (&ocr_text, &meta.ocr) {
-                    (Some(t), _) => {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(t!("图中文字", "text in the image")).size(11.5).strong().color(pal.dim));
-                        egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("ocr", id)).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(t).size(12.5).color(pal.text)).wrap().selectable(true));
-                        });
-                    }
-                    (None, None) if self.ocr_available => {
-                        ui.label(RichText::new(t!("正在识别图中文字…", "recognizing text…")).size(11.5).color(pal.faint));
-                    }
-                    (None, None) => {
-                        ui.label(RichText::new(t!("未启用图片文字识别", "text recognition is off")).size(11.5).color(pal.faint));
-                    }
-                    _ => {
-                        ui.label(RichText::new(t!("图中未识别到文字", "no text found in the image")).size(11.5).color(pal.faint));
-                    }
+                let mut copy = false;
+                let mut page = 0;
+                let mut enter = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    let title = if full.x < 340.0 { "OCR" } else { t!("图中文字", "Image text") };
+                    enter = ui.add(egui::Label::new(RichText::new(title).size(11.5).strong().color(pal.dim)).sense(Sense::click())).clicked();
+                    let mut button = |label: &str, hint: &str| ui.small_button(RichText::new(label).size(11.5)).on_hover_text(hint).clicked();
+                    copy = button(t!("复制全部", "Copy all"), "T");
+                    if button(t!("‹ 上一张", "‹ Prev"), "[") { page = -1; }
+                    if button(t!("下一张 ›", "Next ›"), "]") { page = 1; }
+                    if button(t!("放大", "Zoom"), "z") { self.zoom_req = true; }
+                });
+                if let Some(text) = text {
+                    enter |= self.dview.text_view(ui, pal, text, false);
+                } else {
+                    let msg = detail::empty_ocr(meta.ocr.is_none(), self.ocr_available);
+                    enter |= ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(pal.faint)).sense(Sense::click())).clicked();
+                }
+                let ctx = ui.ctx().clone();
+                if copy {
+                    self.copy_ocr(&ctx);
+                } else if page != 0 {
+                    self.browse(&ctx, Browse::Images, page);
+                } else if enter && !focused {
+                    self.focus_ocr(&ctx);
                 }
             }
             Detail::Text { body, .. } => {
-                let body = body.clone();
                 let pager = self.dview.id == id && (self.dview.focused || !self.dview.find.is_empty());
                 let kind = if pager { TextKind::Plain } else { kind };
                 match kind {
-                    TextKind::Color => color_preview(ui, pal, &body),
+                    TextKind::Color => color_preview(ui, pal, body),
                     TextKind::Url => url_preview(ui, pal, body.trim()),
                     TextKind::Path => {
                         ui.add(egui::Label::new(RichText::new(body.trim()).font(FontId::monospace(13.0)).color(pal.text)).wrap().selectable(true));
@@ -1945,7 +2019,9 @@ impl App {
                     }
                     _ => {
                         let mono = matches!(self.detail.as_ref().map(|(_, d)| d), Some(Detail::Text { kind: TextKind::Json | TextKind::Code, .. }));
-                        self.text_view(ui, pal, id, &body, mono);
+                        if self.dview.text_view(ui, pal, body, mono) && !self.dview.focused {
+                            self.focus_detail(&ui.ctx().clone());
+                        }
                     }
                 }
             }
@@ -2401,7 +2477,7 @@ impl App {
             Mode::Normal => (" NORMAL ", pal.accent),
             Mode::Insert => (" INSERT ", pal.tint(TextKind::Url)),
             Mode::Command => (" COMMAND ", pal.tint(TextKind::Json)),
-            Mode::Detail => (" DETAIL ", pal.tint(TextKind::Path)),
+            Mode::Detail => (self.dview.label(), pal.tint(TextKind::Path)),
             Mode::Visual => (if self.marks.visual() { " VISUAL " } else { " SELECT " }, pal.tint(TextKind::Code)),
         };
         let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), pal.on_accent);
@@ -2436,7 +2512,7 @@ impl App {
                 }
                 ui.label(RichText::new(count).size(12.0).color(pal.dim));
                 if !finding {
-                    ui.label(RichText::new(t!("   n/N 下一个/上一个  Esc 清除", "   n/N next/prev  Esc clears")).size(11.5).color(pal.faint));
+                    ui.label(RichText::new(tf!("  n/N 跳转  行 {} 列 {}", "  n/N jump  line {} col {}", self.dview.pos.line + 1, self.dview.pos.col + 1)).size(11.5).color(pal.faint));
                 }
             });
             return;
@@ -2462,6 +2538,8 @@ impl App {
         let inner = rect.shrink2(Vec2::new(10.0, 6.0));
         let mut open_actions = false;
         let mut copy = false;
+        let mut yank = false;
+        let compact = mode == Mode::Detail && rect.width() < 670.0;
         let mut quit = false;
         let mut restart = false;
         let mut close = false;
@@ -2495,17 +2573,20 @@ impl App {
                     }
                 }
             });
-            if bar_button(ui, pal, t!("帮助", "help"), "?", false).clicked() {
-                help = true;
-            }
-            if bar_button(ui, pal, t!("菜单", "menu"), "\u{f1050}", false).clicked() {
+            let help_label = t!("帮助", "help");
+            help = bar_button(ui, pal, if compact { "" } else { help_label }, "?", false).on_hover_text(help_label).clicked();
+            if mode == Mode::Detail {
+                let label = t!("复制", "copy");
+                let key = if self.dview.has_selection() { "y" } else { "Y" };
+                yank = bar_button(ui, pal, if compact { "" } else { label }, key, false).on_hover_text(label).clicked();
+            } else if bar_button(ui, pal, t!("菜单", "menu"), "\u{f1050}", false).clicked() {
                 open_actions = true;
             }
-            let label = if self.cfg.paste_on_enter { t!("粘贴", "paste") } else { t!("复制", "yank") };
-            if !self.items.is_empty() && bar_button(ui, pal, label, "⏎", true).clicked() {
+            let label = if mode == Mode::Detail || self.cfg.paste_on_enter { t!("粘贴", "paste") } else { t!("复制", "yank") };
+            if !self.items.is_empty() && bar_button(ui, pal, if compact { "" } else { label }, "⏎", true).on_hover_text(label).clicked() {
                 copy = true;
             }
-            if let Some(u) = &self.update {
+            if let Some(u) = self.update.as_ref().filter(|_| mode != Mode::Detail) {
                 let link = ui
                     .add(egui::Label::new(RichText::new(tf!("[新版本 {}]", "[v{} available]", u.version)).size(12.0).color(pal.accent)).sense(Sense::click()))
                     .on_hover_text(t!("打开下载页面", "open the download page"))
@@ -2568,16 +2649,21 @@ impl App {
         if mode == Mode::Detail {
             // ruler: where the cursor is, and the keys of this mode
             let d = &self.dview;
-            let pct = if d.total <= 1 { 100 } else { d.cursor * 100 / (d.total - 1) };
-            ctx_text = format!(
-                "{}    {}",
-                tf!("第 {}/{} 行 {}%", "line {}/{} {}%", d.cursor + 1, d.total.max(1), pct),
-                t!("j/k 移动  / 查找  h 返回列表", "j/k move  / find  h back to the list")
-            );
-            showcmd = d.count.clone();
+            let position = match d.target {
+                DetailTarget::Text => tf!("条目 {}/{total}", "item {}/{total}", self.selected + 1),
+                DetailTarget::ImageOcr => self.image_position(),
+            };
+            let ruler = tf!("行 {}/{} 列 {}", "line {}/{} col {}", d.pos.line + 1, d.total.max(1), d.pos.col + 1);
+            let hint = if d.has_selection() {
+                t!("y 复制  Esc 取消", "y copy  Esc cancel")
+            } else {
+                t!("v/V 选取  / 查找  Esc 返回", "v/V select  / find  Esc back")
+            };
+            ctx_text = if compact { format!("{position}  {ruler}") } else { format!("{position}  {ruler}  {hint}") };
+            showcmd = d.showcmd();
         }
         let x = block.right() + 10.0;
-        let showcmd_w = if showcmd.is_empty() { 0.0 } else { 60.0 };
+        let showcmd_w = if showcmd.is_empty() { 0.0 } else { 10.0 + showcmd.len() as f32 * 8.0 };
         let room = buttons.response.rect.left() - 12.0 - showcmd_w;
         let left = elided(p, &ctx_text, FontId::proportional(12.0), pal.dim, room - x);
         p.galley(Pos2::new(x, rect.center().y - left.size().y / 2.0), left, pal.dim);
@@ -2587,7 +2673,9 @@ impl App {
         if open_actions {
             self.actions = if self.actions.is_some() { None } else { Some(0) };
         }
-        if copy {
+        if mode == Mode::Detail && (copy || yank) {
+            self.activate_detail(&ui.ctx().clone(), copy);
+        } else if copy {
             self.pending_activate = Some(self.cfg.paste_on_enter);
         }
         if quit {
@@ -2718,6 +2806,7 @@ impl App {
             }
         }
 
+        self.poll_pending_ocr(&ctx);
         let mut action = self.handle_keys(&ctx);
         if self.dirty {
             self.refresh();
@@ -3243,7 +3332,10 @@ mod tests {
         let main = main_font().expect("bundled font decodes");
         eprintln!("decompressed {} bytes in {:?}", (*main.font).as_ref().len(), t.elapsed());
         let fonts: Vec<skrifa::FontRef> = [(*main.font).as_ref(), SYMBOLS_FONT, ICONS_FONT].iter().map(|b| skrifa::FontRef::new(b).unwrap()).collect();
-        let sources = [include_str!("gui.rs"), include_str!("gui/settings.rs"), include_str!("gui/vim.rs"), include_str!("icons.rs")];
+        let sources = [
+            include_str!("gui.rs"), include_str!("gui/settings.rs"), include_str!("gui/vim.rs"), include_str!("gui/zoom.rs"),
+            include_str!("gui/detail.rs"), include_str!("gui/detail/browse.rs"), include_str!("gui/detail/view.rs"), include_str!("icons.rs"),
+        ];
         let mut missing: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines().filter(|l| !l.trim_start().starts_with("//")))

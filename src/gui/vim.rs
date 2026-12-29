@@ -157,7 +157,10 @@ impl App {
             Mode::Command => self.command_keys(ctx),
             Mode::Insert => self.insert_keys(ctx),
             Mode::Normal | Mode::Visual => self.normal_keys(ctx),
-            Mode::Detail => self.detail_keys(ctx),
+            Mode::Detail => {
+                self.detail_keys(ctx);
+                None
+            }
         }
     }
 
@@ -204,6 +207,9 @@ impl App {
                 if let egui::Event::Text(t) = e {
                     keys.extend(t.chars().map(NKey::Char));
                 }
+            }
+            if i.consume_key(Modifiers::NONE, Key::Space) && !keys.iter().any(|k| matches!(k, NKey::Char(' '))) {
+                keys.push(NKey::Char(' '));
             }
             // nothing is typed into the search box in NORMAL mode
             i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
@@ -303,7 +309,6 @@ impl App {
             ("d", 'd') => return Some(Action::Delete(sel)),
             ("y", 'y') => return Some(Action::Activate(sel, false)),
             ("Z", 'Z') | ("Z", 'Q') => self.close(ctx),
-            ("z", _) => self.scroll_to_selected = true,
             // m{key}: put into that pin group (like setting a Vim mark); the
             // built-in one is on 0 (m0); mm without a group on m toggles the first one
             ("m", _) => match self.groups.by_key(c, true).map(|(_, g)| g.board) {
@@ -338,7 +343,7 @@ impl App {
                     let prev = self.section_starts().into_iter().rev().find(|&s| s < sel).unwrap_or(0);
                     self.goto(prev);
                 }
-                'g' | 'd' | 'y' | 'Z' | 'z' | 'm' | '\'' | '`' => self.pending = format!("{count_text}{c}"),
+                'g' | 'd' | 'y' | 'Z' | 'm' | '\'' | '`' => self.pending = format!("{count_text}{c}"),
                 '/' => {
                     self.query.clear();
                     self.dirty = true;
@@ -352,6 +357,9 @@ impl App {
                 'x' | 'X' | 'D' => return Some(Action::Delete(sel)),
                 'o' | 'O' => self.open_selected(ctx),
                 'l' => self.focus_detail(ctx),
+                'z' => { self.open_zoom(ctx); }
+                't' => self.focus_ocr(ctx),
+                'T' => self.copy_ocr(ctx),
                 'e' => self.edit_note(),
                 'E' => self.edit_text(),
                 ' ' => self.actions = Some(0),
@@ -414,7 +422,7 @@ impl App {
     /// `o`: open the selected link or path.
     fn open_selected(&mut self, ctx: &egui::Context) {
         let Some(id) = self.items.get(self.selected).map(|m| m.id) else { return };
-        if let Detail::Text { kind, body } = self.detail(ctx, id) {
+        if let Detail::Text { kind, body, .. } = self.detail(ctx, id) {
             let target = body.trim().to_string();
             match kind {
                 TextKind::Url => open_external(&target),
@@ -523,7 +531,9 @@ impl App {
             "set" | "se" => self.set_option(arg),
             "colo" | "colorscheme" | "theme" => self.set_option(&format!("bg={arg}")),
             "lang" | "language" => self.set_option(&format!("lang={arg}")),
-            "settings" | "options" | "opt" | "options!" => self.open_settings(),
+            "settings" | "options" | "opt" | "options!" => {
+                self.open_settings();
+            }
             "sync" => {
                 let _ = self.run_act(ctx, Act::Sync);
             }
@@ -632,7 +642,9 @@ impl App {
                 self.regex = false;
                 self.dirty = true;
             }
-            "" => self.open_settings(),
+            "" => {
+                self.open_settings();
+            }
             _ => self.notify(tf!("E518: 未知的选项：{key}", "E518: Unknown option: {key}")),
         }
     }
@@ -644,8 +656,8 @@ impl App {
         }
     }
 
-    pub(super) fn open_settings(&mut self) {
-        self.settings = Some(Settings::new(&self.cfg, self.autostart));
+    pub(super) fn open_settings(&mut self) -> &mut Settings {
+        self.settings.insert(Settings::new(&self.cfg, crate::autostart::is_enabled()))
     }
 
     // --------------------------------------------------------------- help --
@@ -669,12 +681,26 @@ impl App {
             (t!("（已标记）P", "(marked) P"), t!("逐条粘贴：先粘贴第一条，之后每按一次粘贴队列快捷键（默认 Alt+Shift+V）粘贴下一条", "paste one by one: the first now, then the paste-queue hotkey (Alt+Shift+V) pastes the next")),
             (t!("（已标记）m d Esc", "(marked) m d Esc"), t!("固定 / 删除 / 取消标记", "pin / delete / unmark")),
             ("{{date}}", t!("固定条目里的占位符：粘贴时填入（{{time}} {{clipboard}} {{input:名字}} …）", "placeholders in pinned items, filled in when pasted ({{time}} {{clipboard}} {{input:name}} …)")),
-            ("l  →", t!("进入详情（带行号/相对行号）：5j ^d/^u 移动，12gg/G 跳行，/ 在详情里搜索，n/N 跳转，h/Esc 返回", "into the detail (line numbers, relative): 5j ^d/^u move, 12gg/G go to line, / find in it, n/N jump, h/Esc back")),
-            (t!("l  （图片）", "l  (image)"), t!("放大查看：滚轮/+ - 缩放，拖动/hjkl 移动，0 适应，1 原始大小，q/Esc 关闭（也可点击图片）", "zoom in: wheel/+ - zoom, drag/hjkl move, 0 fit, 1 actual size, q/Esc close (or click the image)")),
+            ("l  →", t!("进入详情，图片优先显示文字，无文字则放大", "enter detail, showing image text if available or zooming otherwise")),
+            ("t  T", t!("图片或放大时：查看 / 复制全部图中文字", "image or zoom: view / copy all image text")),
+            ("z", t!("列表或详情放大图片（也可点图片）", "zoom from list or detail (or click the image)")),
+            ("+ -  0  1  hjkl", t!("放大时：滚轮缩放，0 适应，1 原始大小，拖动或 hjkl 移动，q/Esc 关闭", "zoom: wheel to scale, 0 fit, 1 actual size, drag or hjkl to pan, q/Esc close")),
+            ("[ ]   Alt+↑↓", t!("详情或放大时：上 / 下一张图片（也可 Ctrl+PgUp/PgDn，放大时可直接 PgUp/PgDn）", "detail or zoom: previous / next image (also Ctrl+PgUp/PgDn, or plain PgUp/PgDn in zoom)")),
+            ("J  K", t!("详情或放大时：下一条 / 上一条，含文本和图片", "detail or zoom: next / previous item, including text")),
+            ("5j  k  ↑↓  d  u", t!("详情：按行移动，d/u 或 Ctrl+D/U 翻半页", "detail: move by line, d/u or Ctrl+D/U for half pages")),
+            ("Space  f  b", t!("向下 / 向上翻页（b 在行首或行选时翻页），也可 Ctrl+F/B 或 PgDn/PgUp", "page down / up (b at line start or in line selection), also Ctrl+F/B or PgDn/PgUp")),
+            ("gg  G  12G  /  n N", t!("首行 / 末行 / 指定行，查找 / 下一个 / 上一个", "first / last / numbered line, find / next / previous")),
+            ("v  V  Ctrl/⌘+A", t!("选字符 / 选整行 / 全选，也可拖选或 Shift+点击", "select characters / whole lines / all, or drag or Shift-click")),
+            ("h l  0 ^ $  w b e", t!("左右、行首 / 首个非空字符 / 行尾、下一词 / 上一词 / 词尾。字符选择时 b 始终退词，← → 逐字移动", "left/right, start/first nonblank/end, next/previous word/end. In v, b always moves by word and ← → by character")),
+            ("y  Ctrl/⌘+C  yy  Y", t!("复制选区 / 当前行 (yy) / 全文 (Y)，写入历史并留在详情", "copy selection, current line (yy) or all (Y) to history and stay in detail")),
+            ("p  ⏎", t!("详情：复制选区或全文到历史并粘贴，关闭弹窗", "detail: record and paste selection or all, then close")),
+            ("Esc  q  ←", t!("Esc 先取消选择，再返回列表。q、非选择时 ← 或行首 h 也可返回", "Esc clears selection then returns to the list. Also q, or ← or h at line start outside selection")),
             ("/  i", t!("搜索（Esc 回到列表，保留关键词）", "search (Esc back to the list, keeps it)")),
             ("^u ^w", t!("搜索时清空 / 删除一个词", "while searching: clear / delete word")),
             ("gt gT  Tab", t!("下一个 / 上一个分组", "next / previous group")),
             ("Space", t!("操作菜单（字母直接执行）", "action menu (letters run actions)")),
+            ("Space a", t!("打开登录时自动启动设置，Ctrl+S 或 ZZ 保存", "open start at login settings, Ctrl+S or ZZ to save")),
+            ("Space t  T  A", t!("选中图片时：查看文字 / 复制文字 / 切换外观。其他条目用 Space t 切换外观", "on images: view text / copy text / change theme. Otherwise Space t changes the theme")),
             ("Esc  q  ZZ", t!("关闭（Esc 先清除计数和搜索）", "close (Esc clears count and search first)")),
             ("?", t!("这份帮助", "this help")),
         ];
@@ -709,10 +735,10 @@ impl App {
             ui.add_space(4.0);
             let out = egui::ScrollArea::vertical().max_height(h - 70.0).vertical_scroll_offset(self.help_scroll).show(ui, |ui| {
                 let table = |ui: &mut egui::Ui, id: &str, rows: Vec<(&str, &str)>| {
-                    egui::Grid::new(id).num_columns(2).min_col_width(150.0).spacing([16.0, 2.0]).show(ui, |ui| {
+                    egui::Grid::new(id).num_columns(2).min_col_width(150.0).max_col_width((w - 210.0).max(130.0)).spacing([16.0, 2.0]).show(ui, |ui| {
                         for (k, d) in rows {
                             ui.label(RichText::new(k).size(11.5).color(pal.accent));
-                            ui.label(RichText::new(d).size(11.5).color(pal.text));
+                            ui.add(egui::Label::new(RichText::new(d).size(11.5).color(pal.text)).wrap());
                             ui.end_row();
                         }
                     });

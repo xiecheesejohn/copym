@@ -4,7 +4,7 @@ use crate::clip::{self, ClipEvent, ClipWriter, MonitorOptions};
 use crate::config::{self, Config};
 use crate::filter::Filters;
 use crate::ipc;
-use crate::model::{Content, Request, Response};
+use crate::model::{Content, OcrAccess, Request, Response};
 use crate::ocr::Ocr;
 use crate::store::{GroupMatcher, Query, Store};
 use std::process::{Child, Command, Stdio};
@@ -47,6 +47,10 @@ impl Shared {
     fn handle(&self, req: Request) -> Response {
         let r = || -> Result<Response, String> {
             Ok(match req {
+                Request::QueryItems { .. } | Request::GetOcr { access: OcrAccess::Agent, .. } | Request::AgentGet { .. }
+                | Request::AgentGroups | Request::AgentCopy { .. } => {
+                    crate::agent::handle(req, &self.store, |text, record| self.copy_text(text, record))
+                }
                 Request::List { query, filter, regex, limit } => {
                     let q = Query::parse(&query, regex)?;
                     Response::Items(self.store.lock().unwrap().list(&q, filter, limit as usize))
@@ -73,6 +77,7 @@ impl Shared {
                     Response::Counts(vec![Some(n as u32)])
                 }
                 Request::Get { id } => Response::Content(self.store.lock().unwrap().get(id)?),
+                Request::GetOcr { id, access: OcrAccess::Popup } => Response::Ocr(self.store.lock().unwrap().ocr(id)?),
                 Request::Thumb { id } => Response::Thumb(self.store.lock().unwrap().thumb(id)?),
                 Request::Activate { id } => {
                     let mut store = self.store.lock().unwrap();
@@ -132,19 +137,7 @@ impl Shared {
                     Response::Ok
                 }
                 Request::CopyText { text, record } => {
-                    let content = Content::Text(text);
-                    // Recorded and broadcast directly below so Wayland (which
-                    // ignores its own selections) and other platforms behave
-                    // the same, without double-recording via the monitor.
-                    self.set_clipboard(&content)?;
-                    if record {
-                        let item = self.sync.get().and_then(|_| self.to_sync_item(&content, crate::model::now_secs()));
-                        self.store.lock().unwrap().insert(content, None)?;
-                        if let (Some(sync), Some(item)) = (self.sync.get(), item) {
-                            sync.broadcast_item(item);
-                        }
-                        self.qingjian_changed();
-                    }
+                    self.copy_text(text, record)?;
                     Response::Ok
                 }
                 Request::QueueStart { ids } => {
@@ -302,6 +295,22 @@ impl Shared {
                 pairing_code: None,
             },
         }
+    }
+
+    fn copy_text(&self, text: String, record: bool) -> Result<(), String> {
+        let content = Content::Text(text);
+        // Record and broadcast here so Wayland (which ignores its own
+        // selections) and other platforms behave the same.
+        self.set_clipboard(&content)?;
+        if record {
+            let item = self.sync.get().and_then(|_| self.to_sync_item(&content, crate::model::now_secs()));
+            self.store.lock().unwrap().insert(content, None)?;
+            if let (Some(sync), Some(item)) = (self.sync.get(), item) {
+                sync.broadcast_item(item);
+            }
+            self.qingjian_changed();
+        }
+        Ok(())
     }
 
     /// Write to the system clipboard and ask the monitor to ignore this echo.
@@ -524,14 +533,13 @@ pub fn run() -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    #[cfg(target_os = "macos")]
-    if crate::autostart::is_enabled() {
-        // older versions wrote a login item without a log file
-        let _ = crate::autostart::set(true);
-    }
     if ipc::Client::connect().is_ok() {
         eprintln!("copym: daemon already running");
         return Ok(());
+    }
+    // Follow a moved executable, but never point the login item at a test instance.
+    if !config::is_secondary_instance() && let Err(e) = crate::autostart::refresh() {
+        eprintln!("copym: autostart: {e}");
     }
     let cfg = Config::load();
     let store = Store::open(&config::data_dir().join("history.sqlite"), cfg.max_items)?;
