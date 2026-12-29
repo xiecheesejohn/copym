@@ -22,6 +22,9 @@ pub(super) struct Settings {
     /// Scroll the focused row into view.
     reveal: bool,
     ignore_patterns: String,
+    agent_exclude_groups: String,
+    agent_ignore_apps: String,
+    agent_ignore_patterns: String,
     sync_peers: String,
     app_input: String,
     autostart: bool,
@@ -43,6 +46,9 @@ impl Settings {
             pending: String::new(),
             reveal: false,
             ignore_patterns: cfg.ignore_patterns.join("\n"),
+            agent_exclude_groups: cfg.agent_exclude_groups.join("\n"),
+            agent_ignore_apps: cfg.agent_ignore_apps.join("\n"),
+            agent_ignore_patterns: cfg.agent_ignore_patterns.join("\n"),
             sync_peers: cfg.sync_peers.join("\n"),
             app_input: String::new(),
             autostart,
@@ -181,6 +187,18 @@ fn megabytes(ui: &mut egui::Ui, bytes: &mut usize, max_mb: f64, k: RowKeys) {
 
 fn lines(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
+fn privacy_list(ui: &mut egui::Ui, pal: &Palette, rows: &mut Rows, title: &str, desc: &str, value: &mut String, hint: &str) {
+    let mut focus = false;
+    row(ui, pal, rows, icons::BAN, title, desc, |_, k| focus = k.activate);
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        let r = ui.add(egui::TextEdit::multiline(value).font(FontId::monospace(12.5)).desired_rows(2).desired_width(f32::INFINITY).hint_text(hint));
+        if focus {
+            r.request_focus();
+        }
+    });
 }
 
 /// Keyboard of the dialog while no text field is being edited.
@@ -525,15 +543,27 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                let mut focus_patterns = false;
-                row(ui, pal, rows, icons::REGEX, t!("不记录的内容", "ignored content"), t!("正则表达式，每行一条", "regular expressions, one per line"), |_, k| focus_patterns = k.activate);
-                ui.horizontal(|ui| {
-                    ui.add_space(40.0);
-                    let r = ui.add(egui::TextEdit::multiline(&mut st.ignore_patterns).font(FontId::monospace(12.5)).desired_rows(3).desired_width(f32::INFINITY).hint_text(r"^\d{6}$"));
-                    if focus_patterns {
-                        r.request_focus();
-                    }
+                let patterns = t!("正则表达式，每行一条", "regular expressions, one per line");
+                privacy_list(ui, pal, rows, t!("不记录的内容", "ignored content"), patterns, &mut st.ignore_patterns, r"^\d{6}$");
+                ui.separator();
+                row(ui, pal, rows, icons::SHIELD, t!("允许 Agent 访问", "agent access"), t!("MCP 和扩展命令行可读取历史", "MCP and enhanced CLI can read history"), |ui, k| {
+                    toggle(ui, pal, &mut d.agent_access, k)
                 });
+                row(ui, pal, rows, icons::FILE_TEXT, t!("允许 Agent 写入", "allow agent writes"), t!("允许 MCP 复制文本到剪贴板", "allow MCP to copy text to the clipboard"), |ui, k| {
+                    toggle(ui, pal, &mut d.agent_allow_write, k)
+                });
+                row(ui, pal, rows, icons::HISTORY, t!("Agent 可查天数", "days visible to agents"), t!("0 表示不限制", "0 for unlimited history"), |ui, k| {
+                    number(ui, &mut d.agent_max_age_days, 0..=u32::MAX, 1.0, "", k)
+                });
+                row(ui, pal, rows, icons::SHIELD_CHECK, t!("向 Agent 隐藏密钥", "mask secrets for agents"), t!("遮盖文本和 OCR 中的常见密钥", "mask common keys in text and OCR"), |ui, k| {
+                    toggle(ui, pal, &mut d.agent_redact_secrets, k)
+                });
+                privacy_list(ui, pal, rows, t!("向 Agent 隐藏分组", "hidden groups for agents"),
+                    t!("分组名或按键，每行一个", "group name or key, one per line"), &mut st.agent_exclude_groups, t!("固定", "Pinned"));
+                privacy_list(ui, pal, rows, t!("向 Agent 隐藏应用", "hidden apps for agents"),
+                    t!("来源名称片段，每行一个", "source name substring, one per line"), &mut st.agent_ignore_apps, "Terminal");
+                privacy_list(ui, pal, rows, t!("向 Agent 隐藏内容", "hidden content for agents"),
+                    patterns, &mut st.agent_ignore_patterns, "(?i)password");
             }
             4 => {
                 row(ui, pal, rows, icons::SCAN_TEXT, t!("识别图片中的文字", "recognize text in images"), t!("可搜索图片里的文字；重启后生效", "makes images searchable; after a restart"), |ui, k| {
@@ -586,8 +616,11 @@ impl App {
 
     fn save_settings(&mut self, ctx: &egui::Context, st: &mut Settings) {
         st.draft.ignore_patterns = lines(&st.ignore_patterns);
+        st.draft.agent_exclude_groups = lines(&st.agent_exclude_groups);
+        st.draft.agent_ignore_apps = lines(&st.agent_ignore_apps);
+        st.draft.agent_ignore_patterns = lines(&st.agent_ignore_patterns);
         st.draft.sync_peers = lines(&st.sync_peers);
-        if let Some(bad) = st.draft.ignore_patterns.iter().find_map(|p| regex_lite::Regex::new(p).err().map(|e| format!("{p}: {e}"))) {
+        if let Some(bad) = st.draft.ignore_patterns.iter().chain(&st.draft.agent_ignore_patterns).find_map(|p| regex_lite::Regex::new(p).err().map(|e| format!("{p}: {e}"))) {
             st.msg = Some((tf!("正则有误：{bad}", "Invalid regular expression: {bad}"), true));
             return;
         }
@@ -697,6 +730,31 @@ mod tests {
     fn row(h: &Harness<'static, App>) -> (usize, usize) {
         let st = h.state().settings.as_ref().expect("settings open");
         (st.section, st.row)
+    }
+
+    #[test]
+    fn agent_privacy_controls_are_independent() {
+        let mut h = harness();
+        for _ in 0..3 {
+            press(&mut h, Key::Tab);
+        }
+        for _ in 0..3 {
+            typed(&mut h, "j");
+        }
+        assert_eq!(row(&h), (3, 3));
+        typed(&mut h, " ");
+        let draft = &h.state().settings.as_ref().unwrap().draft;
+        assert!(draft.agent_access && !draft.agent_allow_write && draft.agent_redact_secrets);
+        typed(&mut h, "j");
+        typed(&mut h, " ");
+        typed(&mut h, "j");
+        typed(&mut h, "h");
+        let draft = &h.state().settings.as_ref().unwrap().draft;
+        assert!(draft.agent_allow_write);
+        assert_eq!(draft.agent_max_age_days, 6);
+        assert!(draft.respect_password_hints);
+        // These edits stay in the draft until the user saves.
+        assert!(!h.state().cfg.agent_access);
     }
 
     /// Tab focused the first control of the next section (a drop-down in

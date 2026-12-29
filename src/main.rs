@@ -6,6 +6,7 @@ extern crate copym_core;
 
 use copym_core::{imgutil, model, store};
 
+mod agent;
 mod autostart;
 mod clip;
 mod config;
@@ -17,15 +18,17 @@ mod icons;
 mod ipc;
 #[cfg(target_os = "linux")]
 mod kde_hotkey;
+mod mcp;
 mod ocr;
 mod paste;
 #[cfg(target_os = "linux")]
 mod system_theme;
 #[cfg(target_os = "linux")]
 mod ppocr;
+mod query;
 mod update;
 
-use model::{Filter, Kind, Request, Response};
+use model::{Filter, Kind, QueryFilter, Request, Response};
 
 const HELP: &str = "copym - fast, modern clipboard manager
 
@@ -35,13 +38,18 @@ USAGE:
 COMMANDS:
     show            Toggle the clipboard popup (default; starts the daemon if needed)
     daemon          Run the background daemon in the foreground
-    list [N]        Print the latest N items (default 20)
+    list [N] [--json]      Print the latest N items (default 20)
+    get ID [--json | --raw | --ocr | --save-image PATH]
+    mcp             Serve MCP tools over stdio (requires the daemon)
     select ID       Put item ID back on the clipboard
     copy [TEXT]     Copy TEXT (or standard input) to the clipboard and the history
     delete ID       Delete item ID (also on synced devices)
     pin ID [GROUP]  Pin / unpin item ID (GROUP: pin group key, name or number)
     pin-current [GROUP]  Put the current clipboard into a pin group (bind it to a shortcut)
-    search [-r] Q   Search text and text inside images (-r: regular expression)
+    search [-r] Q [--json] Search text and text inside images (-r: regular expression)
+    list/search filters: --type all|text|image --since 1h|7d|ISO --until ISO
+                         --source APP --group NAME --pinned --limit N --before-id ID
+    JSON, filters, get and MCP require agent_access in Settings > Privacy.
     queue ID...     Paste these items one by one: the first is on the clipboard now
     paste-next      Paste the next queued item (bind it to a shortcut on Wayland)
     queue           Show the paste queue;  queue clear: empty it
@@ -73,13 +81,17 @@ pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
-    init_language(&config::Config::load().language);
     // Older macOS versions pass "-psn_…" when an .app is opened from Finder.
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("show");
+    // MCP can negotiate and enumerate tools without touching configuration,
+    // starting the GUI or attaching a console over its inherited stdio pipes.
+    if cmd != "mcp" {
+        init_language(&config::Config::load().language);
+    }
 
     #[cfg(windows)]
-    if !matches!(cmd, "daemon" | "gui" | "groups" | "show") {
+    if !matches!(cmd, "daemon" | "gui" | "groups" | "show" | "mcp") {
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
         }
@@ -92,12 +104,9 @@ fn main() {
         "groups" => gui::run("groups"),
         "ocr" => ocr_cmd(&args[1..]),
         "show" | "toggle" => show(),
-        "list" => list(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(20)),
-        "search" => {
-            let regex = args.get(1).is_some_and(|a| a == "-r" || a == "--regex");
-            let q = args[if regex { 2 } else { 1 }.min(args.len())..].join(" ");
-            print_items(Request::List { query: q, filter: Filter::All, regex, limit: 50 })
-        }
+        "list" | "search" => list(&args[1..], cmd == "search"),
+        "get" => get(&args[1..]),
+        "mcp" => mcp::run(),
         "delete" | "rm" => match args.get(1).and_then(|n| n.parse().ok()) {
             Some(id) => simple(Request::Delete { id }),
             None => Err("usage: copym delete ID".into()),
@@ -287,8 +296,104 @@ fn find_board(arg: Option<&String>) -> Result<u32, String> {
     }
 }
 
-fn list(n: u32) -> Result<(), String> {
-    print_items(Request::List { query: String::new(), filter: Filter::All, regex: false, limit: n })
+fn list(args: &[String], search: bool) -> Result<(), String> {
+    let mut f = QueryFilter { limit: if search { 50 } else { 20 }, ..Default::default() };
+    let now = model::now_secs();
+    let mut json = false;
+    let mut enhanced = false;
+    let mut words = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("missing value for {flag}"));
+        match flag {
+            "-r" | "--regex" if search => {
+                f.regex = true;
+                continue;
+            }
+            "--" => {
+                words.extend(args);
+                break;
+            }
+            "--json" => json = true,
+            "--pinned" => f.pinned_only = true,
+            "--type" => f.kind = query::kind(value()?)?,
+            "--since" => f.since = Some(query::time(value()?, now)?),
+            "--until" => f.until = Some(query::time(value()?, now)?),
+            "--source" => f.source = Some(value()?.into()),
+            "--group" => f.group = Some(value()?.into()),
+            "--limit" => f.limit = value()?.parse().map_err(|_| "invalid --limit")?,
+            "--before-id" => f.before_id = Some(value()?.parse().map_err(|_| "invalid --before-id")?),
+            other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
+            arg => {
+                words.push(arg);
+                continue;
+            }
+        }
+        enhanced = true;
+    }
+    if search {
+        f.query = words.join(" ");
+    } else if let [n] = words.as_slice() {
+        f.limit = n.parse().map_err(|_| "invalid list size")?;
+    } else if !words.is_empty() {
+        return Err("usage: copym list [N] [--json] [filters]".into());
+    }
+    if !enhanced {
+        return print_items(Request::List { query: f.query, filter: Filter::All, regex: f.regex, limit: f.limit });
+    }
+    let out = query::send(Request::QueryItems { filter: f, include_full_text: false })?;
+    if json {
+        println!("{}", out.data);
+    } else {
+        for it in out.data["items"].as_array().ok_or("invalid list")? {
+            let image = it["kind"] == "image";
+            let size = image.then(|| (it["width"].as_u64().unwrap_or(0), it["height"].as_u64().unwrap_or(0)));
+            print_row(it["id"].as_u64().ok_or("invalid id")?, it["pinned"] == true, size,
+                it[if image { "ocr" } else { "preview" }].as_str().unwrap_or(""));
+        }
+    }
+    Ok(())
+}
+
+fn get(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: copym get ID [--json | --raw | --ocr | --save-image PATH]";
+    let (id, flags) = args.split_first().ok_or(USAGE)?;
+    let id = id.parse().map_err(|_| USAGE)?;
+    let mode = match flags {
+        [] => "",
+        [s] if matches!(s.as_str(), "--raw" | "--ocr" | "--json") => s.as_str(),
+        [s, _] if s == "--save-image" => s.as_str(),
+        _ => return Err(USAGE.into()),
+    };
+    let req = if mode == "--ocr" {
+        Request::GetOcr { id }
+    } else {
+        Request::AgentGet { id, offset_chars: 0, max_chars: u64::MAX, include_image: mode == "--save-image" }
+    };
+    let out = query::send(req)?;
+    match mode {
+        "--json" => println!("{}", out.data),
+        "--raw" => print!("{}", out.data["text"].as_str().ok_or("not a text item")?),
+        "--ocr" => print!("{}", out.data["ocr"].as_str().ok_or("no OCR available for this item")?),
+        "--save-image" => {
+            use std::io::Write;
+            let png = out.png.ok_or_else(|| out.data["image_omitted"].as_str().unwrap_or("not an image item"))?;
+            std::fs::File::create_new(&flags[1]).and_then(|mut file| file.write_all(&png)).map_err(|e| e.to_string())?;
+        }
+        _ => println!("{}", out.data["text"].as_str().or_else(|| out.data["ocr"].as_str()).unwrap_or("[image]")),
+    }
+    Ok(())
+}
+
+fn print_row(id: u64, pinned: bool, image: Option<(u64, u64)>, text: &str) {
+    let pin = if pinned { "*" } else { " " };
+    if let Some((w, h)) = image {
+        let text = text.chars().take(80).collect::<String>().replace('\n', " ");
+        println!("{pin}{id:>6}  [image {w}x{h}] {text}");
+    } else {
+        let line = text.chars().take(100).collect::<String>().replace(['\n', '\r', '\t'], " ");
+        println!("{pin}{id:>6}  {line}");
+    }
 }
 
 fn print_items(req: Request) -> Result<(), String> {
@@ -298,16 +403,9 @@ fn print_items(req: Request) -> Result<(), String> {
         _ => return Err("unexpected response".into()),
     };
     for it in items {
-        let pin = if it.pinned { "*" } else { " " };
         match it.kind {
-            Kind::Text => {
-                let line: String = it.preview.chars().take(100).collect::<String>().replace(['\n', '\r', '\t'], " ");
-                println!("{pin}{:>6}  {line}", it.id);
-            }
-            Kind::Image => {
-                let text: String = it.ocr.as_deref().unwrap_or("").chars().take(80).collect::<String>().replace('\n', " ");
-                println!("{pin}{:>6}  [image {}x{}] {text}", it.id, it.width, it.height)
-            }
+            Kind::Text => print_row(it.id, it.pinned, None, &it.preview),
+            Kind::Image => print_row(it.id, it.pinned, Some((it.width.into(), it.height.into())), it.ocr.as_deref().unwrap_or("")),
         }
     }
     Ok(())
