@@ -24,6 +24,44 @@ fn finds_ignoring_ascii_case() {
 }
 
 #[test]
+fn chunk_starts_at_a_line() {
+    let body = "aaa\nbbb\nccc";
+    let d = buffer(body);
+    assert_eq!(d.starts, [0, 4, 8]);
+    assert_eq!(d.position(body, 9), Pos { line: 2, col: 1 });
+    assert_eq!(d.position(body, 2), Pos { line: 0, col: 2 });
+
+    // Reposition beyond the first chunk: align to a line when possible,
+    // or to the next UTF-8 character in one exceptionally long line.
+    let lines = "中文\n".repeat(CHUNK / 7 + 2);
+    let mut d = buffer(&lines);
+    d.place_window(&lines, lines.len() - 1);
+    assert!(d.window > 0 && lines[..d.window].ends_with('\n'));
+    assert!(lines.len() - d.window <= CHUNK);
+    let long = "一二三四".repeat(CHUNK / 12 + 2);
+    let mut d = buffer(&long);
+    d.place_window(&long, long.len());
+    assert_eq!(d.window, long.ceil_char_boundary(long.len() - CHUNK / 2));
+}
+
+#[test]
+fn cursor_moves_with_counts_and_matches() {
+    let body: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+    let mut d = buffer(&body);
+    assert_eq!(d.total, 100);
+    type_keys(&mut d, &body, "5j");
+    assert_eq!(d.pos.line, 5);
+    type_keys(&mut d, &body, "50k");
+    assert_eq!(d.pos.line, 0);
+    d.find = "line 42".into();
+    d.prepare(&body);
+    assert_eq!(d.pos.line, 41);
+    assert_eq!(d.match_count(), 1);
+    type_keys(&mut d, &body, "n");
+    assert_eq!(d.pos.line, 41);
+}
+
+#[test]
 fn line_selection_counts_pages_find_and_reversal() {
     let body: String = (1..=100).map(|n| format!("第 {n} 行\r\n")).collect();
     let mut d = buffer(&body);
