@@ -9,7 +9,7 @@ use super::*;
 use copym_core::i18n::{set_lang, Lang};
 use egui_kittest::Harness;
 
-fn item(id: u64, kind: Kind, preview: &str, mins_ago: i64, pinned: bool) -> ItemMeta {
+pub(super) fn item(id: u64, kind: Kind, preview: &str, mins_ago: i64, pinned: bool) -> ItemMeta {
     ItemMeta {
         id,
         kind,
@@ -45,7 +45,7 @@ fn app(theme: &str, lang: Lang) -> App {
     app.items[2].note = Some(t!("部署脚本模板", "deploy script template").into());
     app.layout_list();
     app.selected = 0;
-    app.detail = Some((1, Detail::Text { kind: TextKind::Plain, body: "您的验证码是 482913，5 分钟内有效。".into() }));
+    app.detail = Some((1, Detail::Text { original: None, kind: TextKind::Plain, body: "您的验证码是 482913，5 分钟内有效。".into() }));
     app
 }
 
@@ -175,17 +175,17 @@ fn shots() {
             // the detail pane with the keyboard, finding inside a long text
             shoot(&format!("detail-find-{t}-{l}"), app(theme, lang), WINDOW, |a| {
                 let body: String = (1..=80).map(|n| format!("{n:>3}  line of a long log, request id {n:04} copym ok\n")).collect();
-                a.detail = Some((1, Detail::Text { kind: TextKind::Plain, body }));
+                a.detail = Some((1, Detail::Text { original: None, kind: TextKind::Plain, body }));
                 a.dview.id = 1;
                 a.dview.focused = true;
                 a.dview.find = "0042".into();
             });
             shoot(&format!("detail-lines-{t}-{l}"), app(theme, lang), WINDOW, |a| {
                 let body: String = (1..=80).map(|n| format!("{n:>3}  line of a long log, request id {n:04} copym ok\n")).collect();
-                a.detail = Some((1, Detail::Text { kind: TextKind::Code, body }));
+                a.detail = Some((1, Detail::Text { original: None, kind: TextKind::Code, body }));
                 a.dview.id = 1;
                 a.dview.focused = true;
-                a.dview.cursor = 3;
+                a.dview.pos.line = 3;
             });
             for section in 0..6 {
                 shoot(&format!("settings{section}-{t}-{l}"), app(theme, lang), WINDOW, |a| {

@@ -53,8 +53,13 @@ copym 是一个剪贴板历史管理器，支持 Linux、Windows、macOS 和安�
 | `m` + 字母 | 放进对应的固定分组 |
 | `'` + 字母、`Tab`、`Ctrl+1…9` | 切换分组 |
 | `o` | 打开链接或文件路径 |
-| `l` | 进入详情：`j`/`k` 滚动，`/` 只在详情里搜索，`n`/`N` 跳转，`h`/`Esc` 返回 |
-| `l`（图片）/ 点击图片 | 放大查看：滚轮或 `+` `-` 缩放，拖动或 `hjkl` 移动，`0` 适应窗口，`1` 原始大小，双击切换，`q`/`Esc` 关闭（安卓：点击图片后双指缩放、双击放大） |
+| `l` / `→` | 进入文本详情或图片文字详情，图片无文字时放大 |
+| `t` / `T` | 在列表或放大视图中查看 / 复制完整图中文字，点击文字也能进入详情 |
+| `z` / 点击图片 | 放大图片，滚轮或 `+` `-` 缩放，拖动或 `hjkl` 移动，`0` 适应窗口，`1` 原始大小，双击切换，`q`/`Esc` 关闭（安卓支持双指缩放和双击放大） |
+| `[` / `]`，`K` / `J` | 详情或放大视图中切换上 / 下一张图片，或上 / 下一条任意内容。翻图也可用 `Alt+↑/↓`、`Ctrl+PageUp/PageDown`，放大时可直接用 `PageUp/PageDown` |
+| 详情 `j k`、`d u`、`f b` | 按行、半页、整页移动，支持计数。`gg` / `G` / `12G` 跳行，`/` 查找，`n` / `N` 跳转 |
+| 详情 `v` / `V` / `Ctrl+A` | 按字符、整行或全选，也可拖选或 Shift+点击。`h l` 逐字，`0 ^ $` 定位行首、首个非空字符、行尾，`w b e` 按词移动。非字符选择时行首的 `b` 和行选时的 `b` 向上翻页，`Ctrl+B` 始终向上翻页 |
+| 详情 `y` / `Ctrl+C`、`yy`、`Y` | 复制选区、当前行、全文到剪贴板历史，留在详情。`p` 或回车复制并粘贴选区（未选择时粘贴全文）后关闭弹窗。`Esc` 先取消选择，再返回列表 |
 | `e` | 编辑备注（搜索时也会搜备注） |
 | `E` | 编辑内容：保存后条目留在原位，固定和备注不变；⇧⏎ 保存并复制 |
 | `Space` | 操作菜单 |
@@ -192,8 +197,13 @@ Start at login: turn it on in the settings (`Ctrl+,` in the popup, `⌘,` on mac
 | `m` + letter | Put into that pin group |
 | `'` + letter, `Tab`, `Ctrl+1…9` | Switch group |
 | `o` | Open a link or path |
-| `l` | Into the detail: `j`/`k` scroll, `/` find in it, `n`/`N` jump, `h`/`Esc` back |
-| `l` (image) / click the image | Zoom in: wheel or `+` `-` zoom, drag or `hjkl` move, `0` fit, `1` actual size, double-click toggles, `q`/`Esc` close (Android: tap the image, then pinch or double-tap) |
+| `l` / `→` | Enter detail for text or recognized image text. Images without text open in zoom. |
+| `t` / `T` | In the list or zoom, view / copy all recognized image text. Clicking the text also opens detail. |
+| `z` / click the image | Zoom with the wheel or `+` `-`, pan by dragging or `hjkl`, `0` fit, `1` actual size, double-click toggles, `q`/`Esc` close (Android supports pinch and double-tap) |
+| `[` / `]`, `K` / `J` | In detail or zoom, previous / next image or previous / next item of any kind. Also use `Alt+↑/↓` or `Ctrl+PageUp/PageDown` for images, or just `PageUp/PageDown` in zoom. |
+| Detail `j k`, `d u`, `f b` | Move by line, half page or full page, with counts. Jump with `gg`, `G`, `12G`. Find with `/`, then `n` / `N`. |
+| Detail `v` / `V` / `Ctrl+A` | Select characters, whole lines or all. Drag or Shift-click also works. Use `h l` for characters, `0 ^ $` for line boundaries and `w b e` for words. At column one outside character selection, or in line selection, `b` pages up. `Ctrl+B` always pages up. |
+| Detail `y` / `Ctrl+C`, `yy`, `Y` | Copy the selection, current line or all to history and stay in detail. `p` or Enter records and pastes the selection (or all if unselected) and closes the popup. `Esc` clears the selection, then returns to the list. |
 | `e` | Edit the note (search finds notes too) |
 | `E` | Edit the text: the item keeps its place, pin and note; ⇧⏎ saves and copies |
 | `Space` | Action menu |

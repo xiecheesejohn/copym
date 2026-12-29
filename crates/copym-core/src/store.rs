@@ -42,7 +42,7 @@ const TOMB_TTL: i64 = 30 * 86_400;
 const PREVIEW_CHARS: usize = 600;
 const THUMB_SIZE: u32 = 480;
 /// OCR text sent to the GUI per item (search always uses the full text).
-const OCR_VIEW_CHARS: usize = 4000;
+pub const OCR_VIEW_CHARS: usize = 4000;
 /// Up to version 1 the full-text index only held the first 64 KB of a text;
 /// opening such a database indexes the rest of the longer ones once.
 const OLD_INDEX_BYTES: i64 = 64 * 1024;
@@ -508,7 +508,7 @@ impl Store {
             }
         }
         let (board, ocr) = match old {
-            Some((id, _, board)) => (board, self.ocr_of(id)?),
+            Some((id, _, board)) => (board, self.ocr(id)?),
             None => (0, None),
         };
         let created = now_secs().max((max >> ID_SHIFT) as i64);
@@ -631,7 +631,8 @@ impl Store {
         Ok(vec![(row.meta.hash, at)])
     }
 
-    fn ocr_of(&self, id: u64) -> R<Option<String>> {
+    /// Full OCR text, including an empty string for a processed image with no text.
+    pub fn ocr(&self, id: u64) -> R<Option<String>> {
         self.db.query_row("SELECT text FROM ocr WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)
     }
 

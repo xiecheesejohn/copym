@@ -73,6 +73,7 @@ impl Shared {
                     Response::Counts(vec![Some(n as u32)])
                 }
                 Request::Get { id } => Response::Content(self.store.lock().unwrap().get(id)?),
+                Request::GetOcr { id } => Response::Ocr(self.store.lock().unwrap().ocr(id)?),
                 Request::Thumb { id } => Response::Thumb(self.store.lock().unwrap().thumb(id)?),
                 Request::Activate { id } => {
                     let mut store = self.store.lock().unwrap();

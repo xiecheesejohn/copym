@@ -25,11 +25,14 @@ impl Content {
         }
     }
 
+    pub fn text_hash(text: &str) -> u64 {
+        xxhash_rust::xxh3::xxh3_64_with_seed(text.as_bytes(), 1)
+    }
+
     pub fn hash(&self) -> u64 {
-        use xxhash_rust::xxh3::xxh3_64_with_seed;
         match self {
-            Content::Text(t) => xxh3_64_with_seed(t.as_bytes(), 1),
-            Content::Image { png, .. } => xxh3_64_with_seed(png, 2),
+            Content::Text(t) => Self::text_hash(t),
+            Content::Image { png, .. } => xxhash_rust::xxh3::xxh3_64_with_seed(png, 2),
         }
     }
 }
@@ -57,7 +60,7 @@ pub struct ItemMeta {
     pub pinned: bool,
     pub source: Option<String>,
     pub hash: u64,
-    /// Text recognized in an image (None = not processed yet / not an image).
+    /// OCR preview (None = not processed yet / not an image). Use GetOcr for the full text.
     pub ocr: Option<String>,
     /// Pin group the item is in (`GroupDef::board`); 0 = not pinned.
     pub board: u32,
@@ -162,6 +165,8 @@ pub enum Request {
     QingjianUnpair { id: String },
     /// Fetch what the paired Qingjian devices have now.
     QingjianSync,
+    /// Full text recognized in an image, without the preview length limit.
+    GetOcr { id: u64 },
 }
 
 /// A release newer than the running build.
@@ -206,6 +211,8 @@ pub enum Response {
     Queue { left: u32, total: u32, hotkey: String },
     /// A structure owned by another crate, as JSON.
     Json(String),
+    /// None while pending, Some("") when no text was recognized.
+    Ocr(Option<String>),
 }
 
 pub fn now_secs() -> i64 {

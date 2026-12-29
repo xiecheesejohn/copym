@@ -98,6 +98,27 @@ fn groups_by_rules() {
 }
 
 #[test]
+fn ocr_keeps_the_full_text_beyond_the_list_preview() {
+    let p = tmp("full-ocr");
+    let mut s = Store::open(&p, 10).unwrap();
+    let png = imgutil::encode_png(2, 2, &[255; 16]).unwrap();
+    let img = Content::Image { png, width: 2, height: 2 };
+    let id = s.insert(img.clone(), None).unwrap();
+    assert_eq!(s.ocr(id).unwrap(), None);
+    let prefix = "字".repeat(OCR_VIEW_CHARS);
+    let full = format!("{prefix}末尾\nEnglish 42!");
+    s.set_ocr(img.hash(), full.clone()).unwrap();
+    assert_eq!(s.list(&q(""), Filter::Image, 1)[0].ocr.as_ref(), Some(&prefix));
+    assert_eq!(s.ocr(id).unwrap().as_ref(), Some(&full));
+    let moved = s.insert(img.clone(), None).unwrap();
+    assert_eq!(s.ocr(moved).unwrap(), Some(full));
+    s.set_ocr(img.hash(), String::new()).unwrap();
+    assert_eq!(s.ocr(moved).unwrap().as_deref(), Some(""));
+    drop(s);
+    rm(&p);
+}
+
+#[test]
 fn regex_and_ocr_search() {
     let p = tmp("regex");
     let mut s = Store::open(&p, 50).unwrap();
