@@ -1,4 +1,4 @@
-//! Full-window image viewer (`l` / `→` / a click on an image): zoom with the
+//! Full-window image viewer (`z` / a click on an image): zoom with the
 //! wheel, a pinch, `+` `-`, `0` fit, `1` actual size; pan by dragging or
 //! `h` `j` `k` `l`; `q` / `Esc` closes.
 
@@ -41,8 +41,9 @@ impl App {
         };
         if tex.is_none() {
             self.notify(t!("无法读取图片", "cannot read the image"));
-            return true;
+            return false;
         }
+        self.pending_page = None;
         self.zoom = Some(ImageZoom { tex, size, scale: None, offset: Vec2::ZERO });
         self.search_mode = false;
         true
@@ -61,15 +62,32 @@ impl App {
         let view = ctx.content_rect();
         let fit = fit_scale(z.size, view);
         let mut close = false;
+        let mut page = None;
+        let mut ocr = None;
         let mut factor = 1.0;
         let mut pan = Vec2::ZERO;
         ctx.input_mut(|i| {
             close = i.consume_key(Modifiers::NONE, Key::Escape);
+            for (m, k, dir) in [
+                (Modifiers::ALT, Key::ArrowUp, -1), (Modifiers::ALT, Key::ArrowDown, 1),
+                (Modifiers::CTRL, Key::PageUp, -1), (Modifiers::CTRL, Key::PageDown, 1),
+                (Modifiers::NONE, Key::PageUp, -1), (Modifiers::NONE, Key::PageDown, 1),
+            ] {
+                if i.consume_key(m, k) {
+                    page = Some((Browse::Zoom, dir));
+                }
+            }
             for e in &i.events {
                 if let egui::Event::Text(t) = e {
                     for c in t.chars() {
                         match c {
                             'q' => close = true,
+                            '?' => self.help = true,
+                            't' | 'T' => ocr = Some(c),
+                            '[' => page = Some((Browse::Zoom, -1)),
+                            ']' => page = Some((Browse::Zoom, 1)),
+                            'J' => page = Some((Browse::Items, 1)),
+                            'K' => page = Some((Browse::Items, -1)),
                             '+' | '=' => factor *= STEP,
                             '-' | '_' => factor /= STEP,
                             '0' => {
@@ -110,6 +128,16 @@ impl App {
         });
         if close {
             self.zoom = None;
+            self.pending_page = None;
+            return;
+        }
+        if let Some(c) = ocr {
+            self.pending_page = None;
+            if c == 't' { self.focus_ocr(ctx); } else { self.copy_ocr(ctx); }
+            return;
+        }
+        if let Some((kind, dir)) = page {
+            self.browse(ctx, kind, dir);
             return;
         }
         if factor != 1.0 {
@@ -122,6 +150,7 @@ impl App {
     }
 
     pub(super) fn zoom_view(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let position = self.image_position();
         let Some(z) = &mut self.zoom else { return };
         let Some(tex) = z.tex.clone() else { return };
         let view = ctx.content_rect();
@@ -177,19 +206,20 @@ impl App {
 
             // status: size, zoom and the keys
             let text = format!(
-                "{}×{}  ·  {:.0}%  ·  {}",
+                "{position}  ·  {}×{}  ·  {:.0}%  ·  {}",
                 z.size.0,
                 z.size.1,
                 s * 100.0,
-                t!("滚轮/+ - 缩放 · 拖动/hjkl 移动 · 0 适应 · 1 原始大小 · 双击切换 · q/Esc 关闭", "wheel/+ - zoom · drag/hjkl move · 0 fit · 1 actual size · double-click toggles · q/Esc close")
+                t!("[ ] 翻图 · t 看文字 · T 复制 · +/- 缩放 · hjkl 移动 · 0 适应 · 1 原图 · q 关闭", "[ ] images · t OCR · T copy · +/- zoom · hjkl pan · 0 fit · 1 actual · q close")
             );
-            let g = p.layout_no_wrap(text, FontId::proportional(12.0), Color32::from_gray(225));
+            let g = elided(&p, &text, FontId::proportional(12.0), Color32::from_gray(225), rect.width() - 32.0);
             let bar = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 22.0), g.size() + Vec2::new(20.0, 10.0));
             p.rect_filled(bar, 6, Color32::from_black_alpha(170));
             p.galley(bar.min + Vec2::new(10.0, 5.0), g, Color32::from_gray(225));
         });
         if close {
             self.zoom = None;
+            self.pending_page = None;
         }
     }
 }

@@ -2,8 +2,8 @@
 //! before taking previews or slices, never trusting the client to filter.
 use crate::config::{self, Config};
 use crate::groups::Groups;
-use crate::model::{Content, ItemMeta, Kind, QueryFilter, Request, Response, now_secs};
-use crate::store::{GroupMatcher, Query, Store};
+use crate::model::{Content, ItemMeta, Kind, OcrAccess, QueryFilter, Request, Response, now_secs};
+use crate::store::{GroupMatcher, OCR_VIEW_CHARS, Query, Store};
 use regex_lite::Regex;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -123,7 +123,7 @@ impl<'a> Policy<'a> {
                         value["text"] = Value::String(body.into_owned());
                     }
                 } else {
-                    value["ocr"] = json!(m.ocr.as_ref().map(|_| body.chars().take(4000).collect::<String>()));
+                    value["ocr"] = json!(m.ocr.as_ref().map(|_| body.chars().take(OCR_VIEW_CHARS).collect::<String>()));
                 }
             }
             View::Get { offset, max } => {
@@ -258,7 +258,7 @@ pub(crate) fn execute(
             }
             Ok(Reply::json(out.value, 1, out.redacted, png))
         }
-        Request::GetOcr { id } => {
+        Request::GetOcr { id, access: OcrAccess::Agent } => {
             let mut redacted = 0;
             let ocr = store
                 .lock()
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(Policy::new(&cfg, &groups, now).unwrap().since, Some(now - 7 * 86400));
         for id in [old, app, group, note, pattern, pin] {
             assert_eq!(read(get(id), &cfg).unwrap_err(), NOT_FOUND);
-            assert_eq!(read(Request::GetOcr { id }, &cfg).unwrap_err(), NOT_FOUND);
+            assert_eq!(read(Request::GetOcr { id, access: OcrAccess::Agent }, &cfg).unwrap_err(), NOT_FOUND);
         }
         let result = read(search(""), &cfg).unwrap();
         assert_eq!(result["items"].as_array().unwrap().len(), 1);
@@ -451,9 +451,9 @@ mod tests {
         assert!(item.png.is_none());
         assert_eq!(item.data["redacted_count"], 1);
         assert_eq!(item.data["ocr"], prefix + "[REDACTED]");
-        assert_eq!(read(Request::GetOcr { id }, &cfg).unwrap().data["ocr"], item.data["ocr"]);
+        assert_eq!(read(Request::GetOcr { id, access: OcrAccess::Agent }, &cfg).unwrap().data["ocr"], item.data["ocr"]);
         cfg.agent_ignore_patterns.push("AKIA".into());
-        assert!(read(Request::GetOcr { id }, &cfg).is_err());
+        assert!(read(Request::GetOcr { id, access: OcrAccess::Agent }, &cfg).is_err());
         assert!(read(get(id), &cfg).is_err());
         assert!(read(search(""), &cfg).unwrap().data["items"].as_array().unwrap().is_empty());
     }

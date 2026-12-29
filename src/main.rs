@@ -366,7 +366,7 @@ fn get(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     };
     let req = if mode == "--ocr" {
-        Request::GetOcr { id }
+        Request::GetOcr { id, access: model::OcrAccess::Agent }
     } else {
         Request::AgentGet { id, offset_chars: 0, max_chars: u64::MAX, include_image: mode == "--save-image" }
     };

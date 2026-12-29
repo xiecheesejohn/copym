@@ -43,7 +43,7 @@ const TOMB_TTL: i64 = 30 * 86_400;
 const PREVIEW_CHARS: usize = 600;
 const THUMB_SIZE: u32 = 480;
 /// OCR text sent to the GUI per item (search always uses the full text).
-const OCR_VIEW_CHARS: usize = 4000;
+pub const OCR_VIEW_CHARS: usize = 4000;
 /// Up to version 1 the full-text index only held the first 64 KB of a text;
 /// opening such a database indexes the rest of the longer ones once.
 const OLD_INDEX_BYTES: i64 = 64 * 1024;
@@ -802,8 +802,12 @@ impl Store {
     /// Inspect a single item under the same projection as a page. PNG bytes
     /// are separate so clients can request OCR without loading the image.
     pub fn query_item<T>(&self, id: u64, project: impl FnOnce(&ItemMeta, &str) -> Option<T>) -> R<Option<T>> {
-        let row = self.rows_by_ids(&[id], true)?.pop();
-        Ok(row.and_then(|r| project(&r.meta, r.haystack())))
+        let Some(mut row) = self.rows_by_ids(&[id], false)?.pop() else { return Ok(None) };
+        match row.meta.kind {
+            Kind::Image => row.meta.ocr = self.ocr(id)?,
+            Kind::Text => row.z = self.text_body(id)?,
+        }
+        Ok(project(&row.meta, row.haystack()))
     }
 
     /// Project matching rows while their full text or OCR is available. A
@@ -1297,9 +1301,12 @@ impl Store {
             let png: Option<Vec<u8>> = self.db.query_row("SELECT png FROM blob WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)?;
             Ok(png.map(|png| Content::Image { png, width, height }))
         } else {
-            let z: Option<Vec<u8>> = self.db.query_row("SELECT z FROM body WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)?;
-            Ok(z.map(|z| Content::Text(decode(&z))))
+            Ok(self.text_body(id)?.map(|z| Content::Text(decode(&z))))
         }
+    }
+
+    fn text_body(&self, id: u64) -> R<Option<Vec<u8>>> {
+        self.db.query_row("SELECT z FROM body WHERE id = ?1", [id as i64], |r| r.get(0)).optional().map_err(e)
     }
 
     pub fn source(&self, id: u64) -> Option<String> {

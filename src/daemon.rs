@@ -4,7 +4,7 @@ use crate::clip::{self, ClipEvent, ClipWriter, MonitorOptions};
 use crate::config::{self, Config};
 use crate::filter::Filters;
 use crate::ipc;
-use crate::model::{Content, Request, Response};
+use crate::model::{Content, OcrAccess, Request, Response};
 use crate::ocr::Ocr;
 use crate::store::{GroupMatcher, Query, Store};
 use std::process::{Child, Command, Stdio};
@@ -47,7 +47,7 @@ impl Shared {
     fn handle(&self, req: Request) -> Response {
         let r = || -> Result<Response, String> {
             Ok(match req {
-                Request::QueryItems { .. } | Request::GetOcr { .. } | Request::AgentGet { .. }
+                Request::QueryItems { .. } | Request::GetOcr { access: OcrAccess::Agent, .. } | Request::AgentGet { .. }
                 | Request::AgentGroups | Request::AgentCopy { .. } => {
                     crate::agent::handle(req, &self.store, |text, record| self.copy_text(text, record))
                 }
@@ -77,6 +77,7 @@ impl Shared {
                     Response::Counts(vec![Some(n as u32)])
                 }
                 Request::Get { id } => Response::Content(self.store.lock().unwrap().get(id)?),
+                Request::GetOcr { id, access: OcrAccess::Popup } => Response::Ocr(self.store.lock().unwrap().ocr(id)?),
                 Request::Thumb { id } => Response::Thumb(self.store.lock().unwrap().thumb(id)?),
                 Request::Activate { id } => {
                     let mut store = self.store.lock().unwrap();
