@@ -126,6 +126,27 @@ copym restart | copym quit   # 重启 / 退出
 copym config             # 显示配置文件位置
 ```
 
+### JSON 查询与 MCP
+
+先启动 `copym daemon`，在「设置 › 隐私」打开「允许 Agent 访问」（`agent_access = true`）。新增筛选、`--json`、`get` 和 MCP 共用守护进程的权限检查。原有本地命令和弹窗仍按原方式访问历史。只给可信客户端配置以下 stdio 服务，如有需要将 `copym` 换成可执行文件的绝对路径。
+
+```json
+{"mcpServers":{"copym":{"command":"copym","args":["mcp"]}}}
+```
+
+```sh
+copym list 5 --json --type text --since 1h --source Code
+copym search -r '发票|收据' --json --type image --since 7d --limit 10
+copym list --json --group 固定 --pinned --until 2026-12-01T12:00:00+08:00
+copym get ID --json          # 或 --raw、--ocr、--save-image 新文件.png
+```
+
+时间范围含两端，未写时区按 UTC 计算。把 `next_before_id` 传给下一次查询的 `--before-id` 或 MCP 的 `before_id`，直到返回 `null`。扫描有时间预算，即使当前页为空也可能有下一页。
+
+- 默认关闭访问，开启后只读最近 7 天（`agent_max_age_days`，0 为不限）。`clipboard_latest`、`clipboard_search`、`clipboard_get`、`clipboard_groups` 共用这些限制。只有另行开启 `agent_allow_write` 才能使用 `clipboard_copy`。默认记录并按已有设置同步，传 `record: false` 可跳过记录。
+- `agent_exclude_groups`（名称或按键）、`agent_ignore_apps`（来源名称片段）、`agent_ignore_patterns`（正文、OCR、备注正则）均为字符串数组，默认空，不影响录制。配置改动下次调用生效。守护进程将调用摘要和返回、脱敏数量记入 `daemon.log`。
+- `agent_redact_secrets` 默认开启，遮盖常见密钥。图片默认只返回完整 OCR 和元数据。设置 `include_image: true` 可获取最长边 1536 像素的 PNG，加 `original_resolution: true` 可取原图。若 OCR 识别到密钥则不返回图片。识别可能遗漏敏感信息，请谨慎授权图片访问。
+
 ### 配置
 
 配置文件在 `~/.config/copym/config.toml`（Windows：`%APPDATA%\copym\`，macOS：`~/Library/Application Support/copym/`），大部分选项也可以在设置界面里改。常用的有：
@@ -268,6 +289,27 @@ copym pin-current Replies  # pin the current clipboard into a pin group
 copym restart | copym quit
 copym config               # where the config file is
 ```
+
+### JSON queries and MCP
+
+Start `copym daemon` and enable **Settings › Privacy › Agent access** (`agent_access = true`). The daemon checks the same policy for new filters, `--json`, `get` and MCP. Existing local commands and the popup retain their usual access. Add this stdio server to trusted clients only. Use the absolute executable path if needed.
+
+```json
+{"mcpServers":{"copym":{"command":"copym","args":["mcp"]}}}
+```
+
+```sh
+copym list 5 --json --type text --since 1h --source Code
+copym search -r 'invoice|receipt' --json --type image --since 7d --limit 10
+copym list --json --group Pinned --pinned --until 2026-12-01T12:00:00Z
+copym get ID --json         # or --raw, --ocr, --save-image new-file.png
+```
+
+Time bounds are inclusive and default to UTC. Pass `next_before_id` as `--before-id` or MCP `before_id` until it is null. Even an empty page can have a cursor when the scan reaches its time budget.
+
+- Access defaults to off. Once enabled, `clipboard_latest`, `clipboard_search`, `clipboard_get` and `clipboard_groups` can read the last seven days (`agent_max_age_days`, 0 for unlimited). Enable `agent_allow_write` separately for `clipboard_copy`. Copies are recorded and may sync by default. Pass `record: false` to skip recording.
+- `agent_exclude_groups` (names or keys), `agent_ignore_apps` (source substrings) and `agent_ignore_patterns` (regexes on text, OCR and notes) are independent of capture settings. They default to empty string arrays. Changes apply on the next call. The daemon logs filter flags, result and redaction counts in `daemon.log`.
+- `agent_redact_secrets` defaults to true and masks common keys. Image details include full OCR. Request PNG pixels with `include_image: true` (longest edge up to 1536px) and optionally `original_resolution: true`. If OCR detects a secret, the image is withheld. OCR and masking can miss sensitive information.
 
 ### Configuration
 

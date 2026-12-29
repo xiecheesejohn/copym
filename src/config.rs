@@ -29,6 +29,15 @@ pub struct Config {
     pub ignore_apps: Vec<String>,
     /// Regular expressions; matching texts are not recorded.
     pub ignore_patterns: Vec<String>,
+    /// Enhanced CLI and MCP share this opt-in policy, independent of capture.
+    pub agent_access: bool,
+    pub agent_allow_write: bool,
+    /// Zero disables the age limit.
+    pub agent_max_age_days: u32,
+    pub agent_exclude_groups: Vec<String>,
+    pub agent_ignore_apps: Vec<String>,
+    pub agent_ignore_patterns: Vec<String>,
+    pub agent_redact_secrets: bool,
     /// Wayland: when the clipboard owner quits and the clipboard becomes empty,
     /// re-offer the latest item.
     pub restore_empty_clipboard: bool,
@@ -119,6 +128,13 @@ impl Default for Config {
             .map(String::from)
             .to_vec(),
             ignore_patterns: Vec::new(),
+            agent_access: false,
+            agent_allow_write: false,
+            agent_max_age_days: 7,
+            agent_exclude_groups: Vec::new(),
+            agent_ignore_apps: Vec::new(),
+            agent_ignore_patterns: Vec::new(),
+            agent_redact_secrets: true,
             restore_empty_clipboard: true,
             poll_interval_ms: 500,
             close_on_focus_lost: true,
@@ -376,6 +392,28 @@ pub fn log_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_privacy_defaults_and_settings_roundtrip() {
+        let before = "# keep this\ntheme = \"dark\"\n";
+        let old: Config = toml::from_str(before).unwrap();
+        assert!(!old.agent_access && !old.agent_allow_write);
+        assert_eq!(old.agent_max_age_days, 7);
+        assert!(old.agent_redact_secrets);
+        let draft = Config {
+            agent_access: true, agent_allow_write: true, agent_max_age_days: 0,
+            agent_ignore_apps: vec!["Terminal".into()], agent_exclude_groups: vec!["Private".into()],
+            agent_ignore_patterns: vec![r"^\d{6}$".into()], agent_redact_secrets: false,
+            ..old.clone()
+        };
+        let changes = draft.changed(&old);
+        assert_eq!(changes.len(), 7);
+        let values: Vec<_> = changes.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let text = with_values(before, &values).unwrap();
+        assert!(text.contains("# keep this"));
+        let saved: Config = toml::from_str(&text).unwrap();
+        assert!(saved.changed(&draft).is_empty());
+    }
 
     #[test]
     fn ignore_apps_keeps_the_rest_of_the_file() {
