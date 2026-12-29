@@ -195,6 +195,10 @@ impl Config {
                     Config::default()
                 }
             },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("copym: cannot read {}: {e}; using defaults", path.display());
+                Config::default()
+            }
             Err(_) => {
                 let cfg = Config::default();
                 if let Some(dir) = path.parent() {
@@ -231,9 +235,14 @@ pub fn list_value(items: &[String]) -> toml_edit::Value {
 /// and formatting) as it is.
 pub fn save_values(values: &[(&str, toml_edit::Value)]) -> Result<(), String> {
     let path = config_path();
-    let text = with_values(&std::fs::read_to_string(&path).unwrap_or_default(), values)?;
+    let original = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!("config_version = {CONFIG_VERSION}\n"),
+        Err(e) => return Err(tf!("读取 {} 失败：{e}", "Could not read {}: {e}", path.display())),
+    };
+    let text = with_values(&original, values)?;
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|e| tf!("创建 {} 失败：{e}", "Could not create {}: {e}", dir.display()))?;
     }
     std::fs::write(&path, text).map_err(|e| tf!("保存 {} 失败：{e}", "Could not save {}: {e}", path.display()))
 }
@@ -241,9 +250,17 @@ pub fn save_values(values: &[(&str, toml_edit::Value)]) -> Result<(), String> {
 fn with_values(text: &str, values: &[(&str, toml_edit::Value)]) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| tf!("config.toml 格式有误，未保存：{e}", "config.toml is invalid, nothing saved: {e}"))?;
     for (key, value) in values {
-        doc[key] = toml_edit::Item::Value(value.clone());
+        let mut new = value.clone();
+        if let Some(old) = doc.get(key).and_then(toml_edit::Item::as_value) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        doc[key] = toml_edit::Item::Value(new);
     }
-    Ok(doc.to_string())
+    // The daemon must be able to load the result, even if the old file had
+    // valid TOML syntax but the wrong type for a setting.
+    let text = doc.to_string();
+    toml::from_str::<Config>(&text).map_err(|e| tf!("config.toml 配置有误，未保存：{e}", "config.toml is invalid, nothing saved: {e}"))?;
+    Ok(text)
 }
 
 /// Settings the daemon only reads at start.
@@ -275,7 +292,6 @@ pub const RESTART_KEYS: &[&str] = &[
 ];
 
 impl Config {
-    /// Every setting as a TOML value, by key.
     /// Bring a file written by an older version up to date. Returns the keys
     /// to write back (empty when nothing changed).
     fn upgrade(&mut self) -> Vec<(&'static str, toml_edit::Value)> {
@@ -294,19 +310,21 @@ impl Config {
         out
     }
 
-    pub fn values(&self) -> Vec<(String, toml_edit::Value)> {
-        let text = toml::to_string(self).unwrap_or_default();
-        let doc: toml_edit::DocumentMut = text.parse().unwrap_or_default();
-        doc.iter().filter_map(|(k, v)| v.as_value().map(|v| (k.to_string(), v.clone()))).collect()
+    /// Every setting as a TOML value, by key. A serialization failure must
+    /// never be mistaken for an empty set of changes.
+    fn values(&self) -> Result<Vec<(String, toml_edit::Value)>, String> {
+        let text = toml::to_string(self).map_err(|e| tf!("无法写入设置：{e}", "Cannot write settings: {e}"))?;
+        let doc: toml_edit::DocumentMut = text.parse().map_err(|e| tf!("无法写入设置：{e}", "Cannot write settings: {e}"))?;
+        Ok(doc.iter().filter_map(|(k, v)| v.as_value().map(|v| (k.to_string(), v.clone()))).collect())
     }
 
     /// Keys whose values differ from `other`.
-    pub fn changed(&self, other: &Config) -> Vec<(String, toml_edit::Value)> {
-        let theirs = other.values();
-        self.values()
+    pub fn changed(&self, other: &Config) -> Result<Vec<(String, toml_edit::Value)>, String> {
+        let theirs = other.values()?;
+        Ok(self.values()?
             .into_iter()
             .filter(|(k, v)| theirs.iter().find(|(k2, _)| k2 == k).is_none_or(|(_, v2)| v.to_string().trim() != v2.to_string().trim()))
-            .collect()
+            .collect())
     }
 }
 
@@ -328,8 +346,31 @@ fn host_name() -> Option<String> {
 
 /// `COPYM_HOME` (developer/testing aid) relocates all files, so a second
 /// instance can run side by side.
-fn home_override() -> Option<PathBuf> {
+#[cfg(not(test))]
+pub(crate) fn home_override() -> Option<PathBuf> {
     std::env::var_os("COPYM_HOME").map(PathBuf::from)
+}
+
+/// Parallel UI tests save real files. Keep them and the IPC socket isolated
+/// without mutating the process environment or touching a running instance.
+#[cfg(test)]
+pub(crate) fn home_override() -> Option<PathBuf> {
+    struct Home(PathBuf);
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    thread_local! {
+        static HOME: Home = {
+            let name = format!("copym-test-{}-{:?}", std::process::id(), std::thread::current().id());
+            let dir = PathBuf::from("target").join(name);
+            std::fs::create_dir_all("target").unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            Home(dir)
+        };
+    }
+    Some(HOME.with(|home| home.0.clone()))
 }
 
 pub fn is_secondary_instance() -> bool {
@@ -406,13 +447,13 @@ mod tests {
             agent_ignore_patterns: vec![r"^\d{6}$".into()], agent_redact_secrets: false,
             ..old.clone()
         };
-        let changes = draft.changed(&old);
+        let changes = draft.changed(&old).unwrap();
         assert_eq!(changes.len(), 7);
         let values: Vec<_> = changes.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let text = with_values(before, &values).unwrap();
         assert!(text.contains("# keep this"));
         let saved: Config = toml::from_str(&text).unwrap();
-        assert!(saved.changed(&draft).is_empty());
+        assert!(saved.changed(&draft).unwrap().is_empty());
     }
 
     #[test]
@@ -453,8 +494,30 @@ mod tests {
         let mut b = a.clone();
         b.theme = "dark".into();
         b.max_items = 9;
-        let keys: Vec<String> = b.changed(&a).into_iter().map(|(k, _)| k).collect();
+        let keys: Vec<String> = b.changed(&a).unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["max_items", "theme"]);
-        assert!(a.changed(&a.clone()).is_empty());
+        assert!(a.changed(&a.clone()).unwrap().is_empty());
+        b.sync_peers = vec!["192.168.1.10:47800".into()];
+        b.qingjian_send = false;
+        b.paste_shortcut = "ctrl+shift+v".into();
+        let keys: Vec<_> = b.changed(&a).unwrap().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["max_items", "paste_shortcut", "theme", "sync_peers", "qingjian_send"]);
+    }
+
+    #[test]
+    fn save_values_preserves_comments_and_rejects_unreadable_files() {
+        let path = config_path();
+        std::fs::write(&path, "# notes\ntheme = 'dark' # my theme\n").unwrap();
+        save_values(&[("theme", "light".into()), ("sync_peers", list_value(&["host:1234".into()]))]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# notes") && text.contains("# my theme"));
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.theme, "light");
+        assert_eq!(cfg.sync_peers, ["host:1234"]);
+        for bad in [b"\xff".as_slice(), b"max_items = 'many'"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(save_values(&[("theme", "dark".into())]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
     }
 }

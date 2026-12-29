@@ -140,7 +140,7 @@ impl App {
             self.open_settings();
         }
         if open_actions {
-            self.actions = Some(0);
+            self.open_actions();
             return None;
         }
         if regex {
@@ -362,7 +362,7 @@ impl App {
                 'T' => self.copy_ocr(ctx),
                 'e' => self.edit_note(),
                 'E' => self.edit_text(),
-                ' ' => self.actions = Some(0),
+                ' ' => self.open_actions(),
                 'q' => self.close(ctx),
                 _ => {}
             },

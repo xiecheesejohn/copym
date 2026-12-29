@@ -145,7 +145,7 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new(tf!("在 {} 的青简里点「显示配对码」，把 6 位数字填在这里：", "tap \"Show pairing code\" in Qingjian on {} and enter the 6 digits:", n.name)).size(12.0).color(pal.dim));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(code).hint_text("123456").desired_width(120.0).margin(Margin::symmetric(8, 5)));
+                ui.add(vim_edit(egui::TextEdit::singleline(code).hint_text("123456").desired_width(120.0).margin(Margin::symmetric(8, 5))));
                 let ok = code.chars().filter(char::is_ascii_digit).count() == 6;
                 if ui.add_enabled(ok, egui::Button::new(t!("配对", "pair"))).clicked() {
                     pair = Some(format!("{}@{}", code.trim(), n.address));

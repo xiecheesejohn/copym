@@ -111,7 +111,7 @@ impl App {
                     .text_color(pal.text)
                     .lock_focus(true)
                     .code_editor();
-                let r = ui.add(edit);
+                let r = ui.add(vim_edit(edit));
                 if std::mem::take(&mut ed.fresh) {
                     r.request_focus();
                 }

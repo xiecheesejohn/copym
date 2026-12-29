@@ -237,7 +237,7 @@ fn open_window(
             }
             app.sync_open = open == "sync";
             if open == "actions" {
-                app.actions = Some(0);
+                app.open_actions();
             }
             if let Some(section) = open.strip_prefix("settings") {
                 app.open_settings().section = section.trim_start_matches(':').parse().unwrap_or(0);
@@ -270,7 +270,10 @@ fn setup_ctx(ctx: &egui::Context, cfg: &Config) {
         s.interaction.selectable_labels = false;
         s.visuals.window_corner_radius = CornerRadius::same(2);
         s.visuals.menu_corner_radius = CornerRadius::same(2);
-        s.visuals.text_cursor.blink = true;
+        // TextEdit normally paints a centered vertical stroke. vim_edit paints
+        // the cell to the right of the insertion point instead.
+        s.visuals.text_cursor.stroke = Stroke::NONE;
+        s.visuals.text_cursor.blink = false;
         for w in [
             &mut s.visuals.widgets.inactive,
             &mut s.visuals.widgets.hovered,
@@ -672,6 +675,8 @@ struct App {
     list_height: f32,
     /// Action panel (⌘K) open, with the selected action.
     actions: Option<usize>,
+    /// Reveal keyboard moves without fighting manual scrolling.
+    reveal_action: bool,
     /// Primary button clicked in the action bar (paste?).
     pending_activate: Option<bool>,
     /// Quit button clicked.
@@ -864,6 +869,7 @@ impl App {
             item_y: Vec::new(),
             list_height: 0.0,
             actions: None,
+            reveal_action: false,
             pending_activate: None,
             pending_quit: false,
             pending_restart: false,
@@ -1238,10 +1244,21 @@ impl App {
         }
     }
 
-    /// Rows of the action panel for the selected item.
+    fn open_actions(&mut self) {
+        self.actions = Some(0);
+        self.reveal_action = true;
+    }
+
     /// Rows of the action menu. The key column is the row's letter: pressing
     /// it runs the row (which-key style); j/k/⏎ work too.
     fn panel_rows(&self) -> Vec<PanelRow> {
+        let mut rows = self.scrollable_actions();
+        // A fixed footer in both menus, still last in the keyboard order.
+        rows.push(PanelRow::Act(Act::Settings, crate::icons::SETTINGS, t!("设置…", "settings…").into(), ",".into()));
+        rows
+    }
+
+    fn scrollable_actions(&self) -> Vec<PanelRow> {
         use crate::icons as ic;
         let mut rows = Vec::new();
         let act = |a: Act, glyph: &'static str, label: String, key: &str| PanelRow::Act(a, glyph, label, key.to_string());
@@ -1318,7 +1335,6 @@ impl App {
         rows.push(act(Act::Autostart, ic::POWER, t!("登录时自动启动…", "start at login…").into(), "a"));
         rows.push(act(Act::Sync, ic::WIFI, t!("局域网同步…", "LAN sync…").into(), "s"));
         rows.push(act(Act::Groups, ic::LAYERS, t!("管理分组…", "manage groups…").into(), "g"));
-        rows.push(act(Act::Settings, ic::SETTINGS, t!("设置…", "settings…").into(), ","));
         match &self.update {
             Some(u) => rows.push(act(Act::OpenUpdate(u.url.clone()), ic::DOWNLOAD, tf!("下载新版本 {}", "download version {}", u.version), "u")),
             None => rows.push(act(Act::CheckUpdate, ic::REFRESH_CW, tf!("检查更新（v{}）", "check for updates (v{})", env!("CARGO_PKG_VERSION")), "u")),
@@ -1381,6 +1397,7 @@ impl App {
             }
             i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
         });
+        self.reveal_action |= self.actions != Some(sel);
         self.actions = Some(sel);
         if close {
             self.actions = None;
@@ -1515,12 +1532,13 @@ impl App {
             };
             let edit = egui::TextEdit::singleline(&mut self.query)
                 .hint_text(RichText::new(hint).color(pal.faint))
+                .interactive(self.settings.is_none() && self.actions.is_none())
                 .desired_width(ui.available_width())
                 .font(FontId::proportional(15.0))
                 .text_color(pal.text)
                 .frame(egui::Frame::NONE)
                 .margin(Margin::symmetric(0, 4));
-            let r = ui.add(edit.id(egui::Id::unique("search")));
+            let r = ui.add(vim_edit(edit.id(egui::Id::unique("search"))));
             if r.changed() {
                 self.selected = 0;
                 self.dirty = true;
@@ -1731,12 +1749,10 @@ impl App {
                         };
                         ui.painter().rect_filled(row, 0, fill);
                         if selected {
-                            // cursor bar, like a selected line in a terminal UI
-                            let bar = Rect::from_min_size(row.min, Vec2::new(3.0, row.height()));
-                            ui.painter().rect_filled(bar, 0, pal.accent);
+                            row_cursor(ui, row, pal);
                         }
                         if marked {
-                            ui.painter().text(Pos2::new(row.left() + 12.0, row.center().y), Align2::CENTER_CENTER, crate::icons::CHECK, icon_font(12.0), pal.tint(TextKind::Code));
+                            ui.painter().text(Pos2::new(row.left() + 15.0, row.center().y), Align2::CENTER_CENTER, crate::icons::CHECK, icon_font(11.0), pal.tint(TextKind::Code));
                         }
                         let kind = if meta.kind == Kind::Image { TextKind::Image } else { classify(&meta.preview, false) };
                         // line number (relative to the cursor, like `set relativenumber`, absolute on the cursor line)
@@ -1817,7 +1833,7 @@ impl App {
                         if resp.secondary_clicked() {
                             self.dview.leave();
                             self.selected = i;
-                            self.actions = Some(0);
+                            self.open_actions();
                         }
                     }
                 }
@@ -2135,7 +2151,7 @@ impl App {
                         let busy = self.sync_job.is_some();
                         ui.add_enabled(
                             !busy,
-                            egui::TextEdit::singleline(&mut self.sync_input).hint_text(t!("8 位配对码，可附 @IP:端口", "8-digit code, optionally @IP:port")).desired_width(270.0).margin(Margin::symmetric(8, 5)),
+                            vim_edit(egui::TextEdit::singleline(&mut self.sync_input).hint_text(t!("8 位配对码，可附 @IP:端口", "8-digit code, optionally @IP:port")).desired_width(270.0).margin(Margin::symmetric(8, 5))),
                         );
                         let label = if busy { t!("正在配对…", "pairing…") } else { t!("加入", "join") };
                         if ui.add_enabled(!busy && !self.sync_input.trim().is_empty(), egui::Button::new(label)).clicked() {
@@ -2327,7 +2343,7 @@ impl App {
                         let old_name = g.name.clone();
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(t!("名称", "name")).size(12.0).color(pal.dim));
-                            changed |= ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 4))).changed();
+                            changed |= ui.add(vim_edit(egui::TextEdit::singleline(&mut g.name).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 4)))).changed();
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(t!("内容类型", "content")).size(12.0).color(pal.dim));
@@ -2351,7 +2367,7 @@ impl App {
                         }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(t!("按键", "key")).size(12.0).color(pal.dim));
-                            changed |= ui.add(egui::TextEdit::singleline(&mut g.key).char_limit(1).desired_width(24.0).margin(Margin::symmetric(6, 4))).changed();
+                            changed |= ui.add(vim_edit(egui::TextEdit::singleline(&mut g.key).char_limit(1).desired_width(24.0).margin(Margin::symmetric(6, 4)))).changed();
                             let hint = if g.board > 0 { t!("' 跳到分组 · m 放进分组", "' go to · m put into") } else { t!("' 跳到分组", "' go to the group") };
                             ui.label(RichText::new(hint).size(11.5).color(pal.faint));
                         });
@@ -2359,7 +2375,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(t!("全局快捷键", "global shortcut")).size(12.0).color(pal.dim));
                                 changed |= ui
-                                    .add(egui::TextEdit::singleline(&mut g.hotkey).hint_text("Ctrl+Alt+1").desired_width(150.0).margin(Margin::symmetric(8, 4)))
+                                    .add(vim_edit(egui::TextEdit::singleline(&mut g.hotkey).hint_text("Ctrl+Alt+1").desired_width(150.0).margin(Margin::symmetric(8, 4))))
                                     .on_hover_text(t!("不用打开弹窗，把当前剪贴板的内容放进这个分组；重启 copym 后生效", "puts the current clipboard into this group without opening the popup; takes effect after restarting copym"))
                                     .changed();
                             });
@@ -2370,21 +2386,21 @@ impl App {
                         ui.label(RichText::new(t!("内容正则（每行一条，匹配任意一条即可；(?i) 忽略大小写）", "content regexes (one per line, any may match; (?i) ignores case)")).size(12.0).color(pal.dim));
                         changed |= ui
                             .add(
-                                egui::TextEdit::multiline(&mut ed.patterns)
+                                vim_edit(egui::TextEdit::multiline(&mut ed.patterns)
                                     .font(FontId::monospace(12.5))
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text(t!(r"例：^\s*https?://", r"e.g. ^\s*https?://")),
+                                    .hint_text(t!(r"例：^\s*https?://", r"e.g. ^\s*https?://"))),
                             )
                             .changed();
                         ui.label(RichText::new(t!("来源正则：来源应用或同步设备名（每行一条，可留空）", "source regexes: app or synced device name (one per line, optional)")).size(12.0).color(pal.dim));
                         changed |= ui
                             .add(
-                                egui::TextEdit::multiline(&mut ed.apps)
+                                vim_edit(egui::TextEdit::multiline(&mut ed.apps)
                                     .font(FontId::monospace(12.5))
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text(t!("例：(?i)chrome|firefox", "e.g. (?i)chrome|firefox")),
+                                    .hint_text(t!("例：(?i)chrome|firefox", "e.g. (?i)chrome|firefox"))),
                             )
                             .changed();
                         }
@@ -2492,7 +2508,7 @@ impl App {
                 (false, 0) => t!("无匹配", "no match").into(),
                 (false, n) => format!("{}/{n}", self.dview.current + 1),
             };
-            let finding = self.dview.finding;
+            let finding = self.dview.finding && self.settings.is_none() && self.actions.is_none();
             ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.label(RichText::new("/").font(FontId::proportional(13.5)).color(pal.text));
@@ -2506,7 +2522,7 @@ impl App {
                     .margin(Margin::ZERO)
                     .interactive(finding)
                     .desired_width((tw + 24.0).clamp(60.0, (ui.available_width() - cw - 220.0).max(60.0)));
-                let resp = ui.add(edit);
+                let resp = ui.add(vim_edit(edit));
                 if finding {
                     resp.request_focus();
                 }
@@ -2518,18 +2534,23 @@ impl App {
             return;
         }
         if let Some(cmd) = &mut self.cmdline {
+            let active = self.settings.is_none() && self.actions.is_none();
             let r = Rect::from_min_max(Pos2::new(block.right() + 10.0, rect.top() + 6.0), Pos2::new(rect.right() - 12.0, rect.bottom() - 6.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.label(RichText::new(":").font(FontId::proportional(13.5)).color(pal.text));
                 let edit = egui::TextEdit::singleline(cmd)
                     .id(egui::Id::unique("cmdline"))
+                    .interactive(active)
                     .font(FontId::proportional(13.5))
                     .text_color(pal.text)
                     .frame(egui::Frame::NONE)
                     .margin(Margin::ZERO)
                     .desired_width(ui.available_width());
-                ui.add(edit).request_focus();
+                let r = ui.add(vim_edit(edit));
+                if active {
+                    r.request_focus();
+                }
             });
             return;
         }
@@ -2671,7 +2692,11 @@ impl App {
             p.text(Pos2::new(room + showcmd_w, rect.center().y), Align2::RIGHT_CENTER, &showcmd, FontId::proportional(12.5), pal.accent);
         }
         if open_actions {
-            self.actions = if self.actions.is_some() { None } else { Some(0) };
+            if self.actions.is_some() {
+                self.actions = None;
+            } else {
+                self.open_actions();
+            }
         }
         if mode == Mode::Detail && (copy || yank) {
             self.activate_detail(&ui.ctx().clone(), copy);
@@ -2695,7 +2720,9 @@ impl App {
     /// ⌘K panel floating above the bottom-right corner.
     fn action_panel(&mut self, ctx: &egui::Context, pal: &Palette) -> Option<Action> {
         let sel = self.actions?;
+        let reveal = std::mem::take(&mut self.reveal_action);
         let rows = self.panel_rows();
+        let (settings, scrollable) = rows.split_last()?;
         let screen = ctx.content_rect();
         let mut clicked = None;
         let mut hovered = None;
@@ -2712,13 +2739,13 @@ impl App {
                     .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if pal.dark { 120 } else { 50 }) })
                     .show(ui, |ui| {
                         ui.set_width(300.0);
-                        egui::ScrollArea::vertical().max_height(screen.height() - FOOTER_H - 30.0).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
                         let mut idx = 0;
-                        for (n, row) in rows.iter().enumerate() {
+                        let mut paint = |ui: &mut egui::Ui, row: &PanelRow| {
                             match row {
                                 PanelRow::Title(t) => {
-                                    if n > 0 {
+                                    if idx > 0 {
                                         let (r, _) = ui.allocate_exact_size(Vec2::new(300.0, 9.0), Sense::hover());
                                         ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, pal.border));
                                     }
@@ -2734,6 +2761,9 @@ impl App {
                                 PanelRow::Act(a, glyph, label, keys) => {
                                     let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 32.0), Sense::click());
                                     if idx == sel {
+                                        if reveal && !matches!(a, Act::Settings) {
+                                            ui.scroll_to_rect(r, None);
+                                        }
                                         ui.painter().rect_filled(r, 7, pal.selected);
                                     }
                                     let danger = matches!(a, Act::Delete);
@@ -2751,8 +2781,19 @@ impl App {
                                     idx += 1;
                                 }
                             }
+                        };
+                        // Leave room for the separator, the pinned row and the panel margins.
+                        let mut area = egui::ScrollArea::vertical().max_height(screen.height() - FOOTER_H - 72.0).animated(false);
+                        if reveal && sel == 0 {
+                            area = area.vertical_scroll_offset(0.0);
                         }
+                        area.show(ui, |ui| {
+                            for row in scrollable {
+                                paint(ui, row);
+                            }
                         });
+                        ui.separator();
+                        paint(ui, settings);
                     });
             });
         if let Some(h) = hovered {
@@ -3015,6 +3056,36 @@ impl App {
 }
 
 // ---------------------------------------------------------------- widgets --
+
+fn row_cursor(ui: &egui::Ui, row: Rect, pal: &Palette) {
+    let block = Rect::from_center_size(row.left_center() + Vec2::new(5.0, 0.0), Vec2::new(8.0, 16.0));
+    ui.painter().rect_filled(block, 0, pal.accent);
+}
+
+/// Paint one translucent cell, keeping a full block at the right edge of a scrolled input.
+fn block_cursor(ui: &egui::Ui, bounds: Rect, caret: Rect, advance: f32) {
+    let width = advance.max(caret.height() * 0.42);
+    let x = caret.center().x.min(bounds.right() - width);
+    let rect = Rect::from_min_size(Pos2::new(x, caret.top()), Vec2::new(width, caret.height()));
+    ui.painter_at(bounds).rect_filled(rect, 0, ui.visuals().selection.stroke.color.gamma_multiply(0.45));
+}
+
+/// Keep egui's editing, selection, scrolling and IME behavior. Use the laid-out
+/// glyph width (including full-width CJK) or one cell at the end of a line.
+fn vim_edit(edit: egui::TextEdit<'_>) -> impl egui::Widget + '_ {
+    move |ui: &mut egui::Ui| {
+        let out = edit.show(ui);
+        let response = out.response.response;
+        if response.has_focus() && let Some(range) = out.cursor_range {
+            let cursor = out.galley.layout_from_cursor(range.primary);
+            let origin = out.galley_pos - Vec2::new(out.galley.rect.left(), 0.0);
+            let caret = out.galley.pos_from_layout_cursor(&cursor).translate(origin.to_vec2());
+            let glyph = out.galley.rows.get(cursor.row).and_then(|r| r.glyphs.get(cursor.column.0));
+            block_cursor(ui, response.rect, caret, glyph.map_or(0.0, |g| g.advance_width));
+        }
+        response
+    }
+}
 
 /// Width and the content height a dialog gets: `want` wide, but always inside
 /// the window (frame margins and a small gap left around it).

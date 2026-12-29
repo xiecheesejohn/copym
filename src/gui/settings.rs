@@ -1,6 +1,6 @@
 //! The settings dialog: every option of config.toml with an icon, grouped in
 //! sections, driven by Vim keys (j/k rows, h/l values, Space toggles, i edits,
-//! Tab / gt sections, Ctrl-S or ZZ saves, q / Esc closes) or the mouse.
+//! Tab / gt sections, :w or Ctrl-S saves, :wq or ZZ saves and closes) or the mouse.
 //! Saving writes only the changed keys (comments in the file stay), applies
 //! what the popup uses at once, asks the daemon to reload what it can, and
 //! offers a restart for the rest.
@@ -19,6 +19,8 @@ pub(super) struct Settings {
     rows: usize,
     /// Keys typed so far ("g", "Z").
     pending: String,
+    /// After ':' the prompt owns the keys until Enter or Esc.
+    cmdline: Option<String>,
     /// Scroll the focused row into view.
     reveal: bool,
     ignore_patterns: String,
@@ -47,6 +49,7 @@ impl Settings {
             row: 0,
             rows: 0,
             pending: String::new(),
+            cmdline: None,
             reveal: false,
             ignore_patterns: cfg.ignore_patterns.join("\n"),
             agent_exclude_groups: cfg.agent_exclude_groups.join("\n"),
@@ -111,7 +114,7 @@ fn row(ui: &mut egui::Ui, pal: &Palette, rows: &mut Rows, glyph: &str, title: &s
     }
     if focused {
         ui.painter().rect_filled(rect, 0, pal.selected);
-        ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(3.0, h)), 0, pal.accent);
+        row_cursor(ui, rect, pal);
         if rows.reveal {
             ui.scroll_to_rect(rect, None);
         }
@@ -163,10 +166,23 @@ fn choice(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, Str
 
 /// Single-line text; `i` / Enter starts editing it, Esc / Enter stops.
 fn text(ui: &mut egui::Ui, value: &mut String, hint: &str, k: RowKeys) {
-    let resp = ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(CONTROL_W - 10.0).margin(Margin::symmetric(8, 4)));
+    let resp = ui.add(vim_edit(egui::TextEdit::singleline(value).hint_text(hint).desired_width(CONTROL_W - 10.0).margin(Margin::symmetric(8, 4))));
     if k.activate {
         resp.request_focus();
     }
+}
+
+/// DragValue owns its TextEdit. Use its IME caret to paint the same block.
+fn drag_value(ui: &mut egui::Ui, value: egui::DragValue<'_>, k: RowKeys) -> egui::Response {
+    if k.activate {
+        let id = ui.next_auto_id();
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    let response = ui.add(value);
+    if response.has_focus() && let Some(ime) = ui.output(|o| o.ime) {
+        block_cursor(ui, response.rect, ime.cursor_rect.intersect(ime.rect), 0.0);
+    }
+    response
 }
 
 /// A number; h/l step it.
@@ -175,7 +191,7 @@ fn number<T: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut T, range: std:
         let v = value.to_f64() + if k.right { step } else { -step };
         *value = T::from_f64(v.clamp(range.start().to_f64(), range.end().to_f64()));
     }
-    ui.add(egui::DragValue::new(value).range(range).speed(step / 10.0).suffix(suffix.to_string()));
+    drag_value(ui, egui::DragValue::new(value).range(range).speed(step / 10.0).suffix(suffix.to_string()), k);
 }
 
 /// A byte size edited in MB; h/l step by 1 MB.
@@ -184,7 +200,7 @@ fn megabytes(ui: &mut egui::Ui, bytes: &mut usize, max_mb: f64, k: RowKeys) {
     if k.left || k.right {
         mb = (mb + if k.right { 1.0 } else { -1.0 }).clamp(0.1, max_mb);
     }
-    let changed = ui.add(egui::DragValue::new(&mut mb).range(0.1..=max_mb).speed(0.1).max_decimals(1).suffix(" MB")).changed();
+    let changed = drag_value(ui, egui::DragValue::new(&mut mb).range(0.1..=max_mb).speed(0.1).max_decimals(1).suffix(" MB"), k).changed();
     if changed || k.left || k.right {
         *bytes = (mb * MB) as usize;
     }
@@ -199,11 +215,19 @@ fn privacy_list(ui: &mut egui::Ui, pal: &Palette, rows: &mut Rows, title: &str, 
     row(ui, pal, rows, icons::BAN, title, desc, |_, k| focus = k.activate);
     ui.horizontal(|ui| {
         ui.add_space(40.0);
-        let r = ui.add(egui::TextEdit::multiline(value).font(FontId::monospace(12.5)).desired_rows(2).desired_width(f32::INFINITY).hint_text(hint));
+        let r = ui.add(vim_edit(egui::TextEdit::multiline(value).font(FontId::monospace(12.5)).desired_rows(2).desired_width(f32::INFINITY).hint_text(hint)));
         if focus {
             r.request_focus();
         }
     });
+}
+
+fn add_ignored_app(apps: &mut Vec<String>, input: &mut String) {
+    let app = input.trim();
+    if !app.is_empty() {
+        apps.push(app.to_string());
+        input.clear();
+    }
 }
 
 /// Keyboard of the dialog while no text field is being edited.
@@ -216,6 +240,8 @@ struct DialogKeys {
     row_keys: RowKeys,
     save: bool,
     close: bool,
+    submit: bool,
+    leave_field: bool,
 }
 
 /// Is a text field being edited? Only then the keys belong to egui. Any
@@ -246,20 +272,29 @@ pub(super) fn dialog_focus(ctx: &egui::Context) -> bool {
     false
 }
 
-fn dialog_keys(ctx: &egui::Context, pending: &mut String) -> DialogKeys {
+fn dialog_keys(ctx: &egui::Context, st: &mut Settings) -> DialogKeys {
     let mut k = DialogKeys::default();
-    let editing = dialog_focus(ctx);
+    let editing = st.cmdline.is_none() && dialog_focus(ctx);
     let popup = egui::Popup::is_any_open(ctx);
     ctx.input_mut(|i| {
         k.save = i.consume_key(Modifiers::CTRL, Key::S) || i.consume_key(Modifiers::COMMAND, Key::S);
         if popup {
             return; // an open drop-down list takes the keys (Esc closes it)
         }
+        if let Some(cmd) = &st.cmdline {
+            if k.save || i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::CTRL, Key::OpenBracket)
+                || (cmd.is_empty() && i.consume_key(Modifiers::NONE, Key::Backspace))
+            {
+                st.cmdline = None;
+                k.leave_field = true;
+            } else {
+                k.submit = i.consume_key(Modifiers::NONE, Key::Enter);
+            }
+            return;
+        }
         if editing {
             // Esc leaves the text field (back to NORMAL), not the dialog
-            if i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::CTRL, Key::OpenBracket) {
-                pending.push('\u{0}'); // marker: surrender focus below
-            }
+            k.leave_field = i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::CTRL, Key::OpenBracket);
             return;
         }
         let mut key = |m: Modifiers, key: Key| i.consume_key(m, key);
@@ -275,9 +310,7 @@ fn dialog_keys(ctx: &egui::Context, pending: &mut String) -> DialogKeys {
         if key(Modifiers::NONE, Key::ArrowRight) {
             k.row_keys.right = true;
         }
-        if key(Modifiers::NONE, Key::Enter) {
-            k.row_keys.activate = true;
-        }
+        let enter = key(Modifiers::NONE, Key::Enter);
         if key(Modifiers::SHIFT, Key::Tab) {
             k.section = -1;
         }
@@ -287,11 +320,19 @@ fn dialog_keys(ctx: &egui::Context, pending: &mut String) -> DialogKeys {
         if key(Modifiers::NONE, Key::Escape) {
             k.close = true;
         }
-        let chars: Vec<char> = i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }).flat_map(|t| t.chars().collect::<Vec<_>>()).collect();
+        let text: String = i.events.iter().filter_map(|e| match e {
+            egui::Event::Text(t) => Some(t.as_str()),
+            _ => None,
+        }).collect();
         i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
-        for c in chars {
-            let op = std::mem::take(pending);
+        for c in text.chars() {
+            if let Some(cmd) = &mut st.cmdline {
+                cmd.push(c);
+                continue;
+            }
+            let op = std::mem::take(&mut st.pending);
             match (op.as_str(), c) {
+                (_, ':') => st.cmdline = Some(String::new()),
                 ("g", 'g') => k.first = true,
                 ("g", 't') => k.section = 1,
                 ("g", 'T') => k.section = -1,
@@ -300,7 +341,7 @@ fn dialog_keys(ctx: &egui::Context, pending: &mut String) -> DialogKeys {
                     k.close = true;
                 }
                 ("Z", 'Q') => k.close = true,
-                (_, 'g') | (_, 'Z') => *pending = c.to_string(),
+                (_, 'g') | (_, 'Z') => st.pending.push(c),
                 (_, 'j') => k.row = 1,
                 (_, 'k') => k.row = -1,
                 (_, 'G') => k.last = true,
@@ -313,6 +354,10 @@ fn dialog_keys(ctx: &egui::Context, pending: &mut String) -> DialogKeys {
                 _ => {}
             }
         }
+        if enter {
+            k.submit = st.cmdline.is_some();
+            k.row_keys.activate = !k.submit;
+        }
     });
     k
 }
@@ -324,9 +369,9 @@ impl App {
             st.frames += 1;
             ctx.request_repaint();
         }
-        let keys = dialog_keys(ctx, &mut st.pending);
-        if st.pending.contains('\u{0}') {
-            st.pending.clear();
+        let starting_cmd = st.cmdline.is_none();
+        let keys = dialog_keys(ctx, &mut st);
+        if keys.leave_field {
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
@@ -408,14 +453,48 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            if let Some((msg, err)) = &st.msg {
-                ui.label(RichText::new(msg).size(12.0).color(if *err { pal.danger } else { pal.ok }));
-            } else if st.autostart != st.orig_autostart {
-                ui.label(RichText::new(t!(
-                    "自动启动尚未保存。按 Ctrl+S 保存，或按 ZZ 保存并关闭。",
-                    "Start at login is unsaved. Ctrl+S saves, ZZ saves and closes."
-                )).size(12.0).color(pal.accent));
-            }
+            // Reserve a single line so commands and long error messages never
+            // shift the save button or push it outside the window.
+            ui.horizontal(|ui| {
+                ui.set_height(20.0);
+                if let Some(cmd) = &mut st.cmdline {
+                    let id = egui::Id::unique("settings-command");
+                    if starting_cmd {
+                        egui::text_edit::TextEditState::default().store(ctx, id);
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(RichText::new(":").monospace().color(pal.accent));
+                    let edit = egui::TextEdit::singleline(cmd).id(id).font(egui::TextStyle::Monospace)
+                        .text_color(pal.text).frame(egui::Frame::NONE).margin(Margin::ZERO).desired_width(f32::INFINITY);
+                    let r = ui.add(vim_edit(edit));
+                    if keys.submit {
+                        r.surrender_focus();
+                        match cmd.trim() {
+                            "w" => save = true,
+                            "wq" | "x" => {
+                                save = true;
+                                keep = false;
+                            }
+                            "q" | "q!" => keep = false,
+                            "" => {}
+                            other => st.msg = Some((tf!("E492: 不是编辑器命令：{other}", "E492: Not an editor command: {other}"), true)),
+                        }
+                        st.cmdline = None;
+                    } else if r.lost_focus() {
+                        st.cmdline = None;
+                    }
+                } else if let Some((msg, err)) = &st.msg {
+                    let label = RichText::new(msg).size(12.0).color(if *err { pal.danger } else { pal.ok });
+                    ui.add(egui::Label::new(label).truncate()).on_hover_text(msg);
+                } else if st.autostart != st.orig_autostart {
+                    let hint = t!(
+                        "自动启动尚未保存。输入 :w 或按 Ctrl+S 保存，输入 :wq 或按 ZZ 保存并关闭。",
+                        "Start at login is unsaved. :w or Ctrl+S saves, :wq or ZZ saves and closes."
+                    );
+                    ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(pal.accent)).truncate()).on_hover_text(hint);
+                }
+            });
             ui.horizontal(|ui| {
                 if ui.button(format!("{}  {}", icons::FILE_COG, t!("打开配置文件", "open config file"))).on_hover_text(crate::config::config_path().display().to_string()).clicked() {
                     open_external(&crate::config::config_path().to_string_lossy());
@@ -444,10 +523,27 @@ impl App {
             st.draft.sync_peers = lines(&st.sync_peers);
         }
         if save {
-            self.save_settings(ctx, &mut st);
-            // ZZ must leave the error (and the draft) on screen if saving failed.
-            keep |= matches!(st.msg, Some((_, true)));
-        } else if !keep && (st.autostart != st.orig_autostart || !st.draft.changed(&st.orig).is_empty()) {
+            match self.save_settings(ctx, &mut st) {
+                Ok(()) => {
+                    let msg = if st.restart {
+                        t!("已保存。部分设置重启 copym 后生效", "Saved. Some settings take effect after restarting copym")
+                    } else {
+                        t!("已保存", "Saved")
+                    };
+                    if keep {
+                        st.msg = Some((msg.into(), false));
+                    } else {
+                        self.notify(msg);
+                    }
+                }
+                Err(e) => {
+                    // :wq, :x and ZZ must not discard the draft on an error.
+                    keep = true;
+                    st.msg = Some((e, true));
+                }
+            }
+            ctx.request_repaint();
+        } else if !keep && (st.autostart != st.orig_autostart || st.draft.changed(&st.orig).map_or(true, |c| !c.is_empty())) {
             self.notify(t!("已放弃未保存的更改", "Discarded unsaved changes"));
         }
         if restart {
@@ -557,14 +653,13 @@ impl App {
                 };
                 row(ui, pal, rows, icons::BAN, t!("不记录的应用", "ignored apps"), apps_desc, |ui, k| {
                     let add = ui.add(egui::Button::new(t!("添加", "add")));
-                    let input = ui.add(egui::TextEdit::singleline(&mut st.app_input).hint_text(if cfg!(windows) { "chrome.exe" } else { t!("应用名", "app name") }).desired_width(110.0));
+                    let input = ui.add(vim_edit(egui::TextEdit::singleline(&mut st.app_input).hint_text(if cfg!(windows) { "chrome.exe" } else { t!("应用名", "app name") }).desired_width(110.0)));
                     if k.activate {
                         input.request_focus();
                     }
                     let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if (add.clicked() || enter) && !st.app_input.trim().is_empty() {
-                        d.ignore_apps.push(st.app_input.trim().to_string());
-                        st.app_input.clear();
+                    if add.clicked() || enter {
+                        add_ignored_app(&mut d.ignore_apps, &mut st.app_input);
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -634,7 +729,7 @@ impl App {
                 row(ui, pal, rows, icons::SERVER, t!("固定地址", "fixed addresses"), t!("找不到设备时，每行一个 IP:端口", "when devices are not found: IP:port per line"), |_, k| focus_peers = k.activate);
                 ui.horizontal(|ui| {
                     ui.add_space(40.0);
-                    let r = ui.add(egui::TextEdit::multiline(&mut st.sync_peers).font(FontId::monospace(12.5)).desired_rows(2).desired_width(f32::INFINITY).hint_text("192.168.1.20:47800"));
+                    let r = ui.add(vim_edit(egui::TextEdit::multiline(&mut st.sync_peers).font(FontId::monospace(12.5)).desired_rows(2).desired_width(f32::INFINITY).hint_text("192.168.1.20:47800")));
                     if focus_peers {
                         r.request_focus();
                     }
@@ -651,31 +746,23 @@ impl App {
         }
     }
 
-    fn save_settings(&mut self, ctx: &egui::Context, st: &mut Settings) {
+    fn save_settings(&mut self, ctx: &egui::Context, st: &mut Settings) -> Result<(), String> {
+        // Saving directly from the input should work without first pressing Add.
+        add_ignored_app(&mut st.draft.ignore_apps, &mut st.app_input);
         let mut patterns = st.draft.ignore_patterns.iter().chain(&st.draft.agent_ignore_patterns);
         if let Some(bad) = patterns.find_map(|p| regex_lite::Regex::new(p).err().map(|e| format!("{p}: {e}"))) {
-            st.msg = Some((tf!("正则有误：{bad}", "Invalid regular expression: {bad}"), true));
-            return;
+            return Err(tf!("正则有误：{bad}", "Invalid regular expression: {bad}"));
         }
+        let changed = st.draft.changed(&st.orig)?;
         if st.autostart != st.orig_autostart {
-            match crate::autostart::set(st.autostart) {
-                Ok(_) => st.orig_autostart = st.autostart,
-                Err(e) => {
-                    st.msg = Some((tf!("自动启动设置失败：{e}", "Could not change start at login: {e}"), true));
-                    return;
-                }
-            }
+            crate::autostart::set(st.autostart).map_err(|e| tf!("自动启动设置失败：{e}", "Could not change start at login: {e}"))?;
+            st.orig_autostart = st.autostart;
         }
-        let changed = st.draft.changed(&st.orig);
         if changed.is_empty() {
-            st.msg = Some((t!("已保存", "Saved").into(), false));
-            return;
+            return Ok(());
         }
         let values: Vec<(&str, toml_edit::Value)> = changed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        if let Err(e) = crate::config::save_values(&values) {
-            st.msg = Some((e, true));
-            return;
-        }
+        crate::config::save_values(&values)?;
         // the popup's own settings apply right away
         if st.draft.font != self.cfg.font {
             install_fonts(ctx, &st.draft.font);
@@ -686,15 +773,11 @@ impl App {
         }
         self.cfg = st.draft.clone();
         // the daemon reloads filters and the paste keys; the rest needs a restart
-        let _ = self.req(&Request::ReloadConfig);
+        st.restart |= !matches!(self.req(&Request::ReloadConfig), Some(Response::Ok));
         st.restart |= changed.iter().any(|(k, _)| crate::config::RESTART_KEYS.contains(&k.as_str()));
         st.orig = st.draft.clone();
-        st.msg = Some(if st.restart {
-            (t!("已保存。部分设置重启 copym 后生效", "Saved. Some settings take effect after restarting copym").into(), false)
-        } else {
-            (t!("已保存", "Saved").into(), false)
-        });
         self.dirty = true;
+        Ok(())
     }
 }
 
@@ -729,7 +812,7 @@ mod tests {
     fn harness() -> Harness<'static, App> {
         let mut app = App::new(Config::default(), Arc::default(), Arc::default());
         app.error = None;
-        app.settings = Some(Settings::new(&app.cfg, false));
+        app.open_settings();
         let mut fonts_ready = false;
         let mut harness = Harness::builder()
             .with_size(Vec2::new(760.0, 480.0))
@@ -763,6 +846,11 @@ mod tests {
     fn row(h: &Harness<'static, App>) -> (usize, usize) {
         let st = h.state().settings.as_ref().expect("settings open");
         (st.section, st.row)
+    }
+
+    fn saved() -> Config {
+        let text = std::fs::read_to_string(crate::config::config_path()).unwrap();
+        toml::from_str(&text).unwrap()
     }
 
     #[test]
@@ -831,6 +919,128 @@ mod tests {
         assert!(!h.state().cfg.agent_access);
     }
 
+    #[test]
+    fn write_command_shows_prompt_and_persists_the_draft() {
+        let mut h = harness();
+        press(&mut h, Key::Tab);
+        typed(&mut h, "l"); // mode on open
+        typed(&mut h, ":");
+        typed(&mut h, "w");
+        assert_eq!(h.state().settings.as_ref().unwrap().cmdline.as_deref(), Some("w"));
+        let prompt = h.ctx.read_response(egui::Id::unique("settings-command")).unwrap();
+        assert!(prompt.has_focus() && h.ctx.content_rect().contains_rect(prompt.rect));
+        assert_eq!(h.state().cfg.popup_focus, "list");
+        press(&mut h, Key::Enter);
+        let st = h.state().settings.as_ref().unwrap();
+        assert!(st.cmdline.is_none() && !st.msg.as_ref().unwrap().1);
+        assert_eq!(st.orig.popup_focus, "search");
+        assert_eq!(h.state().cfg.popup_focus, "search");
+        assert_eq!(saved().popup_focus, "search");
+        typed(&mut h, "j");
+        assert_eq!(row(&h), (1, 1));
+    }
+
+    #[test]
+    fn save_button_commits_active_text_and_number_fields() {
+        let mut h = harness();
+        press(&mut h, Key::Tab);
+        typed(&mut h, "j");
+        typed(&mut h, "j");
+        typed(&mut h, "i");
+        typed(&mut h, "cmd+v");
+        assert!(h.ctx.text_edit_focused());
+        h.get_by_label(t!(":w 保存", ":w save")).click();
+        h.run_steps(4);
+        assert!(h.state().settings.is_some());
+        assert_eq!(saved().paste_shortcut, "cmd+v");
+        // At minimum size the restart offer and save button must still fit.
+        h.set_size(Vec2::new(560.0, 340.0));
+        h.run_steps(4);
+        press(&mut h, Key::Tab);
+        typed(&mut h, "i");
+        typed(&mut h, "500");
+        assert!(h.ctx.text_edit_focused());
+        let save = h.get_by_label(t!(":w 保存", ":w save"));
+        assert!(h.ctx.content_rect().contains_rect(save.rect()), "{:?}", save.rect());
+        save.click();
+        h.run_steps(4);
+        assert_eq!(Config::load().max_items, 500);
+        assert_eq!(h.state().cfg.max_items, 500);
+        assert_eq!(saved().paste_shortcut, "cmd+v");
+    }
+
+    #[test]
+    fn shortcuts_and_write_quit_save_but_quit_discards() {
+        let mut h = harness();
+        for (i, modifiers) in [Modifiers::CTRL, Modifiers::COMMAND].into_iter().enumerate() {
+            h.state_mut().settings.as_mut().unwrap().draft.max_items = 1234 + i;
+            h.key_press_modifiers(modifiers, Key::S);
+            h.run_steps(3);
+            assert_eq!(saved().max_items, 1234 + i);
+        }
+        for (i, cmd) in [":wq", ":x", "ZZ", ":q", ":q!"].into_iter().enumerate() {
+            h.state_mut().open_settings();
+            h.run_steps(3);
+            h.state_mut().settings.as_mut().unwrap().draft.max_items = 2000 + i;
+            typed(&mut h, cmd);
+            if cmd.starts_with(':') {
+                assert!(h.state().settings.is_some());
+                press(&mut h, Key::Enter);
+            }
+            assert!(h.state().settings.is_none(), "{cmd}");
+            assert_eq!(saved().max_items, 2000 + i.min(2), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn save_shortcut_in_the_app_input_commits_once() {
+        let mut h = harness();
+        for _ in 0..3 {
+            press(&mut h, Key::Tab);
+        }
+        typed(&mut h, "j");
+        typed(&mut h, "i");
+        typed(&mut h, " editor ");
+        assert!(h.ctx.text_edit_focused());
+        for _ in 0..2 {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+            h.run_steps(3);
+        }
+        assert_eq!(saved().ignore_apps.iter().filter(|app| *app == "editor").count(), 1);
+        assert!(h.state().settings.as_ref().unwrap().app_input.is_empty());
+    }
+
+    #[test]
+    fn prompt_cancel_and_save_errors_leave_settings_open() {
+        let mut h = harness();
+        typed(&mut h, ":q");
+        press(&mut h, Key::Escape);
+        assert!(h.state().settings.as_ref().unwrap().cmdline.is_none());
+        typed(&mut h, ":");
+        press(&mut h, Key::Backspace);
+        assert!(h.state().settings.as_ref().unwrap().cmdline.is_none());
+        typed(&mut h, ":unknown");
+        press(&mut h, Key::Enter);
+        assert!(h.state().settings.as_ref().unwrap().msg.as_ref().unwrap().1);
+        h.state_mut().settings.as_mut().unwrap().ignore_patterns = "[".into();
+        typed(&mut h, "ZZ");
+        assert!(h.state().settings.as_ref().unwrap().msg.as_ref().unwrap().1);
+        let path = crate::config::config_path();
+        std::fs::write(&path, "theme = [").unwrap();
+        h.state_mut().settings.as_mut().unwrap().ignore_patterns = "^test".into();
+        typed(&mut h, ":wq");
+        press(&mut h, Key::Enter);
+        let st = h.state().settings.as_ref().unwrap();
+        assert!(st.msg.as_ref().unwrap().1);
+        assert_eq!(st.ignore_patterns, "^test");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theme = [");
+        std::fs::write(&path, "# notes\n").unwrap();
+        typed(&mut h, ":wq");
+        press(&mut h, Key::Enter);
+        assert!(h.state().settings.is_none());
+        assert_eq!(saved().ignore_patterns, ["^test"]);
+    }
+
     /// Tab focused the first control of the next section (a drop-down in
     /// "popup"); a focused control used to swallow j/k as if typing.
     #[test]
@@ -893,9 +1103,9 @@ mod tests {
         typed(&mut h, "j"); // "paste keys" row
         assert_eq!(row(&h), (1, 2));
         typed(&mut h, "i");
-        typed(&mut h, "j");
+        typed(&mut h, "j:w");
         assert_eq!(row(&h), (1, 2));
-        assert_eq!(h.state().settings.as_ref().unwrap().draft.paste_shortcut, "j");
+        assert_eq!(h.state().settings.as_ref().unwrap().draft.paste_shortcut, "j:w");
         press(&mut h, Key::Escape);
         assert!(h.state().settings.is_some());
         typed(&mut h, "j");

@@ -13,7 +13,7 @@ fn socket_name() -> io::Result<Name<'static>> {
     {
         use interprocess::local_socket::GenericNamespaced;
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-        let suffix = std::env::var("COPYM_HOME").map(|h| format!("-{:x}", xxhash_rust::xxh3::xxh3_64(h.as_bytes()))).unwrap_or_default();
+        let suffix = crate::config::home_override().map(|h| format!("-{:x}", xxhash_rust::xxh3::xxh3_64(h.to_string_lossy().as_bytes()))).unwrap_or_default();
         format!("copym-{user}{suffix}").to_ns_name::<GenericNamespaced>().map(|n| n.into_owned())
     }
     #[cfg(not(windows))]

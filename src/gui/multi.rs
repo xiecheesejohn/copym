@@ -249,7 +249,7 @@ impl App {
                     m.sep = None;
                 }
                 if m.sep.is_none() {
-                    ui.add(egui::TextEdit::singleline(&mut m.custom).desired_width(90.0).hint_text(r" | \n"));
+                    ui.add(vim_edit(egui::TextEdit::singleline(&mut m.custom).desired_width(90.0).hint_text(r" | \n")));
                 }
             });
             ui.checkbox(&mut m.reverse, t!("倒序（与选择顺序相反）", "reverse (against the marking order)"));

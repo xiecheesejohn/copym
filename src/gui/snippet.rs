@@ -90,7 +90,7 @@ impl App {
             egui::Grid::new("fill-fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 for (n, (field, value)) in f.fields.iter().zip(f.values.iter_mut()).enumerate() {
                     ui.label(RichText::new(&field.name).color(pal.dim));
-                    let r = ui.add(egui::TextEdit::singleline(value).desired_width(w - 140.0).font(FontId::proportional(14.0)).text_color(pal.text));
+                    let r = ui.add(vim_edit(egui::TextEdit::singleline(value).desired_width(w - 140.0).font(FontId::proportional(14.0)).text_color(pal.text)));
                     if fresh && n == 0 {
                         r.request_focus();
                     }

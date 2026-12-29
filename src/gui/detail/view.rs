@@ -161,9 +161,11 @@ impl DetailView {
                     }
                 }
                 painter.galley(origin, galley.clone(), pal.text);
-                if self.focused {
+                if self.focused && !self.finding {
+                    let layout = galley.layout_from_cursor(cursor_at(cursor_byte));
+                    let glyph = galley.rows.get(layout.row).and_then(|r| r.glyphs.get(layout.column.0));
                     let r = caret.translate(origin.to_vec2());
-                    painter.vline(r.left(), r.y_range(), Stroke::new(2.0, pal.accent));
+                    block_cursor(ui, rect, r, glyph.map_or(0.0, |g| g.advance_width));
                 }
                 origin
             });

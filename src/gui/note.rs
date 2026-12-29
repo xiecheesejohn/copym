@@ -66,7 +66,7 @@ impl App {
                 .desired_width(w)
                 .font(FontId::proportional(14.0))
                 .text_color(pal.text);
-            let r = ui.add(edit);
+            let r = ui.add(vim_edit(edit));
             if std::mem::take(&mut ed.fresh) {
                 r.request_focus();
             }

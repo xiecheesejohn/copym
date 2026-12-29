@@ -53,10 +53,7 @@ fn shoot(name: &str, app: App, size: Vec2, prepare: impl FnOnce(&mut App)) {
     shoot_click(name, app, size, prepare, None)
 }
 
-/// Like [`shoot`], clicking at `click` (points) once the UI is up.
-fn shoot_click(name: &str, mut app: App, size: Vec2, prepare: impl FnOnce(&mut App), click: Option<Pos2>) {
-    let Some(dir) = std::env::var_os("COPYM_SHOTS") else { return };
-    prepare(&mut app);
+fn harness(app: App, size: Vec2) -> Harness<'static, App> {
     let mut fonts_ready = false;
     let mut harness = Harness::builder().with_size(size).with_pixels_per_point(2.0).with_accessibility_check(false).build_ui_state(
         move |ui, app: &mut App| {
@@ -70,17 +67,26 @@ fn shoot_click(name: &str, mut app: App, size: Vec2, prepare: impl FnOnce(&mut A
         },
         app,
     );
-    for _ in 0..6 {
-        harness.step();
+    harness.run_steps(6);
+    harness
+}
+
+fn click_at(h: &mut Harness<'_, App>, pos: Pos2) {
+    h.hover_at(pos);
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
     }
+    h.run_steps(4);
+}
+
+/// Like [`shoot`], clicking at `click` (points) once the UI is up.
+fn shoot_click(name: &str, mut app: App, size: Vec2, prepare: impl FnOnce(&mut App), click: Option<Pos2>) {
+    let Some(dir) = std::env::var_os("COPYM_SHOTS") else { return };
+    prepare(&mut app);
+    let mut harness = harness(app, size);
     if let Some(pos) = click {
-        harness.hover_at(pos);
-        harness.step();
-        harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-        harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-        for _ in 0..4 {
-            harness.step();
-        }
+        click_at(&mut harness, pos);
     }
     let image = harness.render().expect("render");
     let path = std::path::Path::new(&dir).join(format!("{name}.png"));
@@ -89,6 +95,100 @@ fn shoot_click(name: &str, mut app: App, size: Vec2, prepare: impl FnOnce(&mut A
 }
 
 const WINDOW: Vec2 = Vec2::new(760.0, 480.0);
+
+/// Menu labels are painted manually. Check their actual screen and scroll
+/// clipping, since a row can exist in panel_rows() and still be invisible.
+fn visible_label(h: &Harness<'_, App>, label: &str) -> Rect {
+    h.output().shapes.iter().find_map(|s| {
+        let egui::Shape::Text(t) = &s.shape else { return None };
+        let bounds = t.visual_bounding_rect();
+        (t.galley.text() == label && s.clip_rect.contains_rect(bounds) && h.ctx.content_rect().contains_rect(bounds)).then_some(bounds)
+    }).unwrap_or_else(|| panic!("label not visible: {label}"))
+}
+
+#[test]
+fn menu_settings_visible_and_keyboard_reveals_scrolled_rows() {
+    for size in [WINDOW, Vec2::new(560.0, 340.0)] {
+        let mut h = harness(app("dark", Lang::Zh), size);
+        let menu = visible_label(&h, t!("菜单", "menu"));
+        click_at(&mut h, menu.center());
+        let settings = visible_label(&h, t!("设置…", "settings…"));
+        assert!(settings.bottom() < size.y - FOOTER_H);
+        assert!(matches!(h.state().panel_acts().first(), Some(Act::Paste)));
+        h.event(egui::Event::Text("Gk".into()));
+        h.run_steps(3);
+        visible_label(&h, t!("退出 copym", "quit copym"));
+        assert_eq!(visible_label(&h, t!("设置…", "settings…")), settings);
+        h.event(egui::Event::Text("jj".into()));
+        h.run_steps(3);
+        visible_label(&h, t!("粘贴到当前窗口", "paste to the active window"));
+        click_at(&mut h, settings.center());
+        assert!(h.state().settings.is_some());
+        h.event(egui::Event::Text("q".into()));
+        h.run_steps(3);
+        h.event(egui::Event::Text("v ".into()));
+        h.run_steps(4);
+        assert!(!h.state().marks.is_empty());
+        visible_label(&h, t!("设置…", "settings…"));
+        h.event(egui::Event::Text(",".into()));
+        h.run_steps(3);
+        assert!(h.state().settings.is_some());
+    }
+}
+
+#[test]
+fn menu_shortcut_from_an_input_gives_the_settings_prompt_focus() {
+    for command in [false, true] {
+        let mut a = app("dark", Lang::Zh);
+        a.search_mode = !command;
+        a.cmdline = command.then(String::new);
+        let mut h = harness(a, WINDOW);
+        let shortcut = if cfg!(target_os = "macos") { Modifiers::MAC_CMD } else { Modifiers::ALT };
+        h.key_press_modifiers(shortcut, Key::K);
+        h.run_steps(4);
+        visible_label(&h, t!("设置…", "settings…"));
+        h.event(egui::Event::Text(",".into()));
+        h.run_steps(4);
+        h.event(egui::Event::Text(":".into()));
+        h.run_steps(2);
+        h.event(egui::Event::Text("w".into()));
+        h.run_steps(2);
+        let prompt = h.ctx.read_response(egui::Id::unique("settings-command")).expect("the dialog receives :w");
+        assert!(prompt.has_focus());
+        assert_eq!(h.state().query, "");
+        assert_eq!(h.state().cmdline.as_deref().unwrap_or(""), "");
+    }
+}
+
+#[test]
+fn text_cursor_covers_a_cell_in_both_themes() {
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        let mut a = app(theme, Lang::Zh);
+        a.search_mode = true;
+        let mut h = harness(a, WINDOW);
+        let style = h.ctx.style_of(h.ctx.theme());
+        assert_eq!(style.visuals.text_cursor.stroke, Stroke::NONE);
+        assert!(!style.visuals.text_cursor.blink);
+        let block = |h: &Harness<'_, App>| {
+            let caret = h.output().platform_output.ime.unwrap().cursor_rect;
+            h.output().shapes.iter().find_map(|s| {
+                let egui::Shape::Rect(r) = &s.shape else { return None };
+                (r.fill == Palette::new(dark).accent.gamma_multiply(0.45)
+                    && (r.rect.left() - caret.center().x).abs() < 1.0 && s.clip_rect.contains_rect(r.rect)).then_some(r.rect)
+            }).expect("focused field paints a visible, translucent block")
+        };
+        let empty = block(&h);
+        assert!(empty.width() >= 6.0 && empty.height() > empty.width());
+        h.event(egui::Event::Text("a中".into()));
+        h.run_steps(3);
+        let end = block(&h);
+        h.key_press(Key::ArrowLeft);
+        h.run_steps(2);
+        let wide = block(&h);
+        assert!(wide.width() > empty.width() * 1.5);
+        assert!((wide.right() - end.left()).abs() < 1.0);
+    }
+}
 
 #[test]
 #[ignore = "renders PNGs; run with COPYM_SHOTS=dir"]
